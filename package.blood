@@ -1,0 +1,10 @@
+Package {
+    name: "proof"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    caps: [.Net, .Scheduler]
+    ffi: Ffi {
+        symbols: ["proof_*"]
+        common: Link { c_sources: ["c/proof.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"], libs: ["curl"] }
+    }
+}

@@ -1,0 +1,31 @@
+/// Shows that a CI runner can build and test the Blood libraries. Deleted once it has.
+namespace proof
+
+pub extern service Native {
+    priv fn has_http2() -> i32 = "proof_has_http2";
+}
+
+test "libcurl links and speaks HTTP/2" {
+    provide { Native } { assert Native.has_http2() == 1 }
+}
+
+test "tasks meet over a loopback socket" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0), std.sys.ListenOptions {})?
+        defer { let _ = try std.sys.Net.close(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let client = fork {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port), .None)?
+                defer { let _ = try std.sys.Net.close(move fd) }
+                std.sys.Net.send(fd, "ping")?
+            }
+            defer std.tasks.Task.cancel(move client)
+            let conn = std.sys.Net.accept(listener)?
+            defer { let _ = try std.sys.Net.close(move conn) }
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(conn, mut got, 16)?
+            assert got.to_str()? == "ping"
+        }
+    }
+}
