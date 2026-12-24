@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   proof:
-    runs-on: [self-hosted, linux, x64, homelab-1, ci-proof-blood-checkpoint-linux]
+    runs-on: [self-hosted, linux, x64, homelab-1, ci-proof-blood-login-linux]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
