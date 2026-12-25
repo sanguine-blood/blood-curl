@@ -1,0 +1,8 @@
+Package {
+    name: "fetch"
+    entry: "fetch.main"
+    deps: [
+        Dep { name: "curl", source: .Path { path: "../.." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

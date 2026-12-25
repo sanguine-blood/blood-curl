@@ -1,0 +1,99 @@
+namespace curl
+
+/// The head of a final response. Linear, so that no copy of its headers is left behind unwiped.
+priv linear struct Head {
+    status: u16
+    headers: http.ClientHeaders
+    /// Whether the response ends here.
+    bodyless: bool
+    /// Whether nothing but the end of the connection says where the body ends.
+    open_ended: bool
+}
+
+/// Reads the head of an answer to `method` as libcurl passes it on: a status line, header lines and an empty line. Values stay bytes, order and repeats are kept, and a folded line joins the one above it with a space.
+priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
+    let headers = http.ClientHeaders.new()
+    errdefer headers_wipe(mut headers)
+    let at = std.bytes.find_byte(raw, 0, raw.len(), '\n') + 1
+    let status = head_status(raw[0..at - 1]) ?? fail .Malformed { detail: "the response has no valid status line" }
+    let name = ""
+    // Never grows, so that no part of a value is left behind in freed memory.
+    let value: Vec<u8> = Vec.with_capacity(raw.len())
+    defer std.crypto.Wipe.wipe_in_place(mut value)
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        let last = raw[at..end].is_empty() || raw[at..end] == b"\r"
+        let line = trim(raw[at..end])
+        let folded = raw[at] == ' ' || raw[at] == '\t'
+        // Any line that starts like this is the last for libcurl, whatever else is in it.
+        let garbled = raw[at] == '\r' && !last
+        at = end + 1
+        if folded && !name.is_empty() {
+            if !line.is_empty() {
+                value.push(' ')
+                value.push_bytes(line)
+            }
+            continue
+        }
+        if !name.is_empty() { head_add(mut headers, name, value)? }
+        if last { break }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() || folded || garbled { fail .Malformed { detail: "a response header line has no name or no colon" } }
+        name = std.text.from_utf8_lossy(line[0..colon])
+        if name.is_empty() { fail .Malformed { detail: "a response header line has no name or no colon" } }
+        value.clear()
+        value.push_bytes(trim(line[colon + 1..line.len()]))
+    }
+    let framing = head_framing(if raw[0..8] == b"HTTP/1.0" { "HTTP/1.0" } else { "HTTP/1.1" }, status, headers, method)?
+    // HTTP/2 has its own way to end a body.
+    Head { status, headers, bodyless: framing is .Empty, open_ended: framing is .UntilClose && raw[0..6] != b"HTTP/2" }
+}
+
+/// Where the body of a response ends. Refuses a head that is not clear about it, which `http.ClientFetch` does too. libcurl makes the best of it, and what that is depends on the release.
+priv fn head_framing(version: str, status: u16, headers: http.ClientHeaders, method: http.Method) -> http.BodyFraming fails { Failure } {
+    let text = "$version $status \r\n"
+    for h in headers.entries() {
+        if h.name.eq_ignore_ascii_case("Content-Length") || h.name.eq_ignore_ascii_case("Transfer-Encoding") { text.push("${h.name}: ${std.text.from_utf8_lossy(h.value.view_of())}\r\n") }
+    }
+    text.push("\r\n")
+    if (try http.parse_reply_head_span(std.bytes.of_str(text), method is .Head)) is .Ok(span) {
+        // libcurl counts bytes in an `i64` and forgets about a length that does not fit.
+        if !(span.framing is .Sized { len } && len > std.i64.MAX.to_u64()) { return span.framing }
+    }
+    fail .Malformed { detail: "the response does not say clearly where its body ends" }
+}
+
+/// The status in `line`, if it is a status line such as `HTTP/1.1 200 OK`. libcurl lets other versions and longer numbers pass.
+priv fn head_status(line: [u8]) -> Option<u16> {
+    let gap = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if line.len() < gap + 4 { return .None }
+    let version = line[0..gap]
+    let reason = line[gap + 4..line.len()]
+    if !reason.is_empty() && reason[0] != ' ' && reason[0] != '\r' { return .None }
+    // The line for HTTP/2 is one that libcurl makes up, without a reason. With one it comes from a server that speaks HTTP/1.1.
+    if !(version == b"HTTP/1.1" || version == b"HTTP/1.0" || version == b"HTTP/2" && trim(reason).is_empty()) { return .None }
+    let status: u16 = 0
+    for digit in line[gap + 1..gap + 4] {
+        if digit < '0' || digit > '9' { return .None }
+        status = status * 10 + (digit - '0').to_u16()
+    }
+    .Some(status)
+}
+
+priv fn head_add(mut headers: http.ClientHeaders, name: str, value: [u8]) fails { Failure } {
+    try { headers.append_bytes(name, value)? } catch { e => fail .Malformed { detail: "invalid response header: ${outside("$e")}" } }
+}
+
+/// Overwrites the values. `http` has no other way to do this from outside.
+priv fn headers_wipe(mut headers: http.ClientHeaders) { http.internal.zeroize_client_headers(mut headers) }
+
+/// `bytes` without the whitespace and line ending around it.
+priv fn trim(bytes: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = bytes.len()
+    while from < to && is_space(bytes[from]) { from += 1 }
+    while to > from && is_space(bytes[to - 1]) { to -= 1 }
+    bytes[from..to]
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }

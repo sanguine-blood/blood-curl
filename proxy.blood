@@ -1,0 +1,182 @@
+/// Proxies: the settings, which requests go through one, and what libcurl is told about it.
+namespace curl
+
+/// Which requests go through a proxy. Loopback hosts are always reached directly.
+///
+/// It is the proxy that connects to the servers, so `allow_private_ips: false` cannot keep a name from leading to a private address there. An address in the URL is still checked.
+@derive(std.Eq)
+pub struct Proxy {
+    /// For `http` requests.
+    priv http: Option<str> = .None
+    /// For `https` requests.
+    priv https: Option<str> = .None
+    /// Hosts to reach directly.
+    priv bypass: Vec<str> = []
+}
+
+/// Every request goes straight to its server, whatever the environment says.
+pub fn Proxy.none() -> Proxy { Proxy {} }
+
+/// Every request goes through the proxy at `url`, such as `http://user:password@proxy.example:3128`.
+///
+/// The scheme can be `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h`, and is `http` when there is none. `socks` is another word for `socks4`, as it is for the `curl` command. The proxy looks up the names of the servers, with `socks4` and `socks5` too, so one for `socks4` has to know SOCKS4a. Name the port, since libcurl's default is 1080, or 443 for `https`. Percent-encode special characters in the user and password. Requests fail with `RequestError.Connect` when the URL cannot be used.
+pub fn Proxy.url(url: str) -> Proxy { Proxy { http: .Some(url.clone()), https: .Some(url.clone()) } }
+
+/// The proxies that the environment names at the time of the call, by the rules of the `curl` command: `http_proxy` for `http` requests, `https_proxy` for `https` requests, `all_proxy` for a kind that has none of its own, and `no_proxy` for the hosts to reach directly.
+///
+/// Upper-case names count when the lower-case one is not set. `HTTP_PROXY` never counts, because a web server can have filled it from a header of the request it is running a program for.
+pub fn Proxy.from_env() -> Proxy needs { std.sys.Env } {
+    Proxy {
+        http: env_first(["http_proxy", "all_proxy", "ALL_PROXY"]),
+        https: env_first(["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]),
+        bypass: host_list(env_first(["no_proxy", "NO_PROXY"]) ?? ""),
+    }
+}
+
+/// Reaches `hosts` directly too. Each is a name, which stands for the names below it as well, an address, a block such as `10.0.0.0/8`, or `*` for every host.
+pub fn Proxy.with_bypass(move p: Proxy, hosts: [str]) -> Proxy {
+    for h in hosts { p.bypass.push(h.clone()) }
+    move p
+}
+
+/// Leaves the URLs out, because they can hold a password.
+impl std.Show for Proxy {
+    fn show(p: Proxy, mut s: str) { s.push(if p.http is .None && p.https is .None { "Proxy.none" } else { "Proxy.(hidden)" }) }
+}
+
+/// The value of the first of `names` that is set and not empty.
+priv fn env_first(names: [str]) -> Option<str> needs { std.sys.Env } {
+    for n in names {
+        if std.sys.Env.var_non_empty(n) is .Some(value) { return .Some(move value) }
+    }
+    .None
+}
+
+/// The hosts in `text`, which can have commas, spaces or both between them.
+priv fn host_list(text: str) -> Vec<str> { std.text.split_whitespace(text.replace(",", " ")) }
+
+/// Overwrites the URLs. The empty text put in their place covers one that was short enough to be stored inline.
+priv fn proxy_wipe(mut p: Proxy) {
+    text_wipe(std.mem.replace(mut p.http, .Some("")))
+    text_wipe(std.mem.replace(mut p.https, .Some("")))
+}
+
+priv fn text_wipe(move s: Option<str>) {
+    if move s is .Some(text) { std.text.zeroize(mut text) }
+}
+
+/// A proxy's URL, taken apart and checked.
+priv struct Route {
+    /// In lower case, one of [[SCHEMES]].
+    scheme: str
+    /// The user and password as they were written, or `""`.
+    login: view str
+    /// The host, and the port if there is one.
+    address: view str
+}
+
+priv const SCHEMES: [str; 7] = ["http", "https", "socks", "socks4", "socks4a", "socks5", "socks5h"]
+
+/// The setting for the proxy that a request to `u` goes through, or `.None` if it goes straight there.
+priv fn proxy_for(p: Proxy, u: http.Url) -> Option<view str> from { p } {
+    if bypasses(p.bypass, u.host) { return .None }
+    match u.scheme {
+        .Http => if p.http is .Some(url) { .Some(url) } else { .None }
+        .Https => if p.https is .Some(url) { .Some(url) } else { .None }
+    }
+}
+
+/// Reads a proxy setting. The failure does not quote it, because it can hold a password in a place where nobody would look for one.
+priv fn route_parse(text: view str) -> Route from { text } fails { Failure } {
+    let scheme_end = text.find("://") ?? 0
+    let scheme: str = if scheme_end == 0 { "http" } else { std.text.lower(text[0..scheme_end]) }
+    let rest: view str = if scheme_end == 0 { text } else { text[scheme_end + 3..text.len()] }
+    let authority: view str = if rest.ends_with("/") { rest[0..rest.len() - 1] } else { rest }
+    let at = authority.rfind("@") ?? authority.len()
+    let login: view str = if at == authority.len() { "" } else { authority[0..at] }
+    let address: view str = if at == authority.len() { authority } else { authority[at + 1..authority.len()] }
+    if !SCHEMES[0..7].any({ known => known == scheme }) || authority.contains("/") || host_port(address) is .None && host_port("$address:1") is .None || has_control(login) {
+        fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" })
+    }
+    Route { scheme, login, address }
+}
+
+/// The host and port that `s` consists of.
+priv fn host_port(s: str) -> Option<(str, u16)> { if (try http.parse_upstream_target(s)) is .Ok(.Tcp { host, port }) { .Some((host.clone(), port)) } else { .None } }
+
+/// Whether `login` has a control character, written out or percent-encoded. Releases of libcurl such as 8.7.1 go to the server without the proxy then, and say nothing.
+priv fn has_control(login: [u8]) -> bool {
+    for i in 0..login.len() {
+        let b = login[i]
+        if b < ' ' || b == 0x7f { return true }
+        if b == '%' && i + 2 < login.len() {
+            let (high, low) = (std.num.digit_value(login[i + 1]), std.num.digit_value(login[i + 2]))
+            if high < 2 && low < 16 || high == 7 && low == 15 { return true }
+        }
+    }
+    false
+}
+
+/// The host and port that libcurl dials for the proxy.
+priv fn route_own(r: Route) -> (str, u16) {
+    let usual = if r.scheme == "https" { "443" } else { "1080" }
+    host_port(r.address) ?? host_port("${r.address}:$usual") ?? ("", 0)
+}
+
+/// Whether the proxy is given a plain `http` request to pass on, with the whole URL for a target. The others only pass bytes through.
+priv fn route_takes_requests(r: Route) -> bool { r.scheme.starts_with("http") }
+
+/// What libcurl calls the proxy's scheme for a request to `host`. With `socks4` and `socks5` it would look up a name by itself, and nobody would check the address. An address stays with them, because not every proxy for SOCKS4 takes one as a name.
+priv fn route_scheme(r: Route, host: str) -> view str from { r } {
+    if block_parse(host) is .Some(_) { return r.scheme }
+    match r.scheme {
+        "socks" | "socks4" => "socks4a"
+        "socks5" => "socks5h"
+        other => other
+    }
+}
+
+/// The URL for libcurl and a request to `host`, to be wiped after use. The credentials are in it because older releases decode the ones in `CURLOPT_PROXYUSERPWD` once more each time a transfer has to wait for a connection.
+priv fn route_url(r: Route, host: str) -> Vec<u8> {
+    let scheme = route_scheme(r, host)
+    // Never grows, so that no part of a password is left behind in freed memory.
+    let out: Vec<u8> = Vec.with_capacity(scheme.len() + 3 * r.login.len() + r.address.len() + 4)
+    out.push_bytes(scheme)
+    out.push_bytes("://")
+    let login: [u8] = r.login
+    for b in login {
+        // libcurl would take what comes after one of these for the host or leave it out, or what comes before for the host. Older releases do so with `@`.
+        match b {
+            '@' => out.push_bytes("%40")
+            '#' => out.push_bytes("%23")
+            '?' => out.push_bytes("%3F")
+            _ => out.push(b)
+        }
+    }
+    if !login.is_empty() { out.push('@') }
+    out.push_bytes(r.address)
+    out
+}
+
+/// `127.0.0.0/8` and `::1`.
+priv const LOOPBACK: [Block; 2] = [Block { hi: 0, lo: 0xffff_7f00_0000, bits: 104 }, Block { hi: 0, lo: 1, bits: 128 }]
+
+/// Whether `host`, spelled as in an `http.Url`, is reached without a proxy.
+priv fn bypasses(list: Vec<str>, host: str) -> bool {
+    let name = bare_name(host)
+    if name == "localhost" || name.ends_with(".localhost") { return true }
+    let ip = block_parse(name)
+    if ip is .Some(i) && LOOPBACK[0..2].any({ b => block_has(b, i) }) { return true }
+    list.any { entry => covers(entry, name, ip) }
+}
+
+/// Whether one entry of a bypass list stands for the host called `name`, which is the address `ip` if it is one.
+priv fn covers(entry: str, name: str, ip: Option<Block>) -> bool {
+    if entry == "*" { return true }
+    if ip is .Some(i) { return block_parse(entry) is .Some(b) && block_has(b, i) }
+    let wanted = bare_name(entry)
+    name == wanted || name.ends_with(".$wanted")
+}
+
+/// A name in lower case, without the dots or the `*.` that can stand around it.
+priv fn bare_name(s: str) -> str { s.ascii_lower_str().trim_bytes { b => b == '.' || b == '*' } }

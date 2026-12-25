@@ -1,0 +1,313 @@
+/// A scripted HTTP server on 127.0.0.1 for tests. Connection `n` plays script `n`: it reads requests, sends exact bytes, waits and closes as told. Everything it reads is recorded.
+namespace curl
+
+/// One step of a connection's script. The connection closes when its script ends or a step fails.
+priv enum Act {
+    /// Read one whole request, head and body, and record it.
+    Take
+    /// Read one request's head and record it. Its body stays unread, so that the close resets the connection.
+    TakeHead
+    /// Read the body that belongs to it after all, and record that as well.
+    TakeBody
+    /// Read whatever arrives next and record it as a head, for protocols other than HTTP.
+    Sip
+    /// Wait until bytes arrive and leave them unread, so that the close resets the connection.
+    Notice
+    /// Send these bytes.
+    Send { bytes: Vec<u8> }
+    /// Answer the last request with a `200` that has its target for a body.
+    Echo
+    /// Send this many bytes of [[pattern]].
+    Pour { len: u64 }
+    /// Send these bytes over and over until the client closes the connection, or for as long as a step can last.
+    Flood { bytes: Vec<u8> }
+    /// Do nothing for this long.
+    Rest { ms: u64 }
+    /// Wait until the test calls [[Loopback.release]] once more.
+    Hold
+    /// Wait until the client closes the connection.
+    Drain
+}
+
+/// A request as the server received it.
+struct Taken { conn: u64, head: Vec<u8>, body: Vec<u8> }
+
+/// What the server has seen so far.
+struct Seen { connections: u64, closed: u64, steps: u64, requests: Vec<Taken> }
+
+/// The test's side of a running server.
+@derive(Copy)
+struct Loopback { port: u16, seen: view std.sync.Mutex<Seen>, gate: view std.sync.Channel<bool> }
+
+/// What tests with a server provide next to a client.
+bundle Machine = { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, Native }
+
+/// Settings that let a client talk to a [[Loopback]].
+priv fn local() -> Config { Config { allow_http: true, allow_private_ips: true } }
+
+/// The longest any one step waits, so that a broken test ends by itself.
+priv const LOOPBACK_LIMIT_NS: u64 = 15_000_000_000
+
+/// Sends `text` as it is.
+priv fn send(text: str) -> Act { .Send(std.bytes.of_str(text)) }
+
+/// Sends a `200` with a `Content-Length` and `body`.
+priv fn reply(body: str) -> Act { send("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body") }
+
+/// A connection that does `acts` for each of `n` requests and then waits for the client to go.
+priv fn repeated(n: u64, acts: Vec<Act>) -> Vec<Act> {
+    let script: Vec<Act> = []
+    for _ in 0..n {
+        for a in acts { script.push(a.clone()) }
+    }
+    script.push(.Drain)
+    script
+}
+
+/// A connection that answers `n` requests.
+priv fn answers(n: u64) -> Vec<Act> { repeated(n, [.Take, reply("hi")]) }
+
+/// Byte `i` of what [[Act.Pour]] sends. The period is prime, so a lost, repeated or moved block shows.
+priv fn pattern(i: u64) -> u8 { (i % 251).to_u8() }
+
+fn Taken.text(t: Taken) -> str { std.text.from_utf8_lossy(t.head.view_of()) }
+
+/// The request line.
+fn Taken.line(t: Taken) -> str { t.text().lines()[0].clone() }
+
+/// Every value sent for header `name`, in order.
+fn Taken.values(t: Taken, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in t.text().lines() {
+        let colon = line.find(":") ?? continue
+        if line[0..colon].eq_ignore_ascii_case(name) { out.push(line[colon + 1..line.len()].trim()) }
+    }
+    out
+}
+
+fn Loopback.url(lb: Loopback, target: str) -> str { "http://127.0.0.1:${lb.port}$target" }
+
+/// Copies of the requests read so far, oldest first.
+fn Loopback.requests(lb: Loopback) -> Vec<Taken> { lb.seen.with { mut s => s.requests.clone() } }
+
+/// How many connections have been accepted.
+fn Loopback.connections(lb: Loopback) -> u64 { lb.seen.with { mut s => s.connections } }
+
+/// Whether the server reads `n` requests within ten seconds.
+fn Loopback.reads(lb: Loopback, n: u64) -> bool needs { std.tasks.Tasks } { lb.comes_to { s => s.requests.len() >= n } }
+
+/// Whether `n` connections come to an end in that time, because their scripts do or because the client closes them. Word of it has had the time to reach the client then.
+fn Loopback.closes(lb: Loopback, n: u64) -> bool needs { std.tasks.Tasks } { lb.comes_to { s => s.closed >= n } }
+
+/// Whether the scripts get through `n` of their steps, all together, in that time. What they have sent has had the time to reach the client then.
+fn Loopback.plays(lb: Loopback, n: u64) -> bool needs { std.tasks.Tasks } { lb.comes_to { s => s.steps >= n } }
+
+priv fn Loopback.comes_to(lb: Loopback, done: Seen -> bool) -> bool needs { std.tasks.Tasks } {
+    let until = std.sync.wait_clock_ns() + 10_000_000_000
+    loop {
+        let there = lb.seen.with { mut s => done(s) }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+        if there { return true }
+        if std.sync.wait_clock_ns() >= until { return false }
+    }
+}
+
+/// Lets one [[Act.Hold]] go on.
+fn Loopback.release(lb: Loopback) { let _ = lb.gate.try_send(true) }
+
+/// A listener on a free port of 127.0.0.1.
+priv fn listen(at: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(at, std.sys.ListenOptions {})? }
+
+/// Whether this machine has a `::1`, which not every container does.
+priv fn has_ipv6() -> bool needs { std.sys.Net } {
+    match try listen(std.sys.SocketAddr.localhost_v6(0)) {
+        .Ok(fd) => {
+            fd_close(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Runs `body` against a server that plays `scripts`, one for each connection in the order they arrive, then stops the server.
+@inline
+priv fn with_loopback<R>(scripts: Vec<Vec<Act>>, at: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0), body: Loopback -> R fails E) -> R needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let listener = listen(at)?
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p
+        .Err(e) => {
+            fd_close(move listener)
+            fail e
+        }
+    }
+    // A fork cannot take a linear value from outside, so descriptors cross as numbers.
+    let raw = std.os.into_raw(move listener)
+    let seen = std.sync.Mutex.new(Seen { connections: 0, closed: 0, steps: 0, requests: [] })
+    defer std.sync.Mutex.into_inner(move seen)
+    let gate = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(move gate)
+    scope {
+        let server = fork { serve(std.os.from_raw(raw), seen, gate, scripts) }
+        defer std.tasks.Task.cancel(move server)
+        body(Loopback { port, seen, gate })?
+    }
+}
+
+/// Accepts a connection for each script and plays them side by side. Nobody listens after the last, so one connection too many fails at once.
+priv fn serve(move listener: std.os.Fd, seen: std.sync.Mutex<Seen>, gate: std.sync.Channel<bool>, scripts: Vec<Vec<Act>>) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for n in 0..scripts.len() {
+            if !ready(listener, .Readable) { break }
+            let conn = std.sys.Net.accept_nonblocking(listener) ?? break
+            seen.with { mut s => s.connections += 1 }
+            let raw = std.os.into_raw(move conn)
+            running.push_linear(fork { play(seen, gate, n, std.os.from_raw(raw), scripts[n]) })
+        }
+        fd_close(move listener)
+        running.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Whether `fd` became ready before the limit and before the scope was cancelled.
+priv fn ready(fd: std.os.Fd, want: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    defer slot_close(move slot)
+    try {
+        let src = slot.io(fd.borrow(), std.sys.Interest.of(want))?
+        std.sync.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + LOOPBACK_LIMIT_NS))? is .Some
+    } catch {
+        std.sys.IoError { .. } | std.tasks.Cancelled {} => false
+    }
+}
+
+priv fn slot_close(move slot: std.sync.IoSlot) needs { std.sys.Poll } { std.sync.IoSlot.close(move slot) ?? () }
+
+priv fn fd_close(move fd: std.os.Fd) needs { std.sys.Net } { std.sys.Net.close(move fd) ?? () }
+
+priv fn play(seen: std.sync.Mutex<Seen>, gate: std.sync.Channel<bool>, n: u64, move conn: std.os.Fd, script: [Act]) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let input = std.bytes.Bytes.new()
+    let target = ""
+    for act in script {
+        let ok = match act {
+            .Take => take(seen, n, conn, mut input, true, mut target)
+            .TakeHead => take(seen, n, conn, mut input, false, mut target)
+            .TakeBody => take_body(seen, conn)
+            .Sip => sip(seen, n, conn)
+            .Notice => ready(conn, .Readable)
+            .Send { bytes } => send_all(conn, bytes)
+            .Echo => send_all(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${target.len()}\r\n\r\n$target"))
+            .Pour { len } => pour(conn, len)
+            .Flood { bytes } => flood(conn, bytes)
+            .Rest { ms } => (try std.tasks.sleep(std.time.millis(ms.to_i64()))) is .Ok
+            .Hold => (try gate.recv()) is .Ok
+            .Drain => drain(conn)
+        }
+        if !ok { break }
+        seen.with { mut s => s.steps += 1 }
+    }
+    fd_close(move conn)
+    seen.with { mut s => s.closed += 1 }
+}
+
+/// Reads one request off `conn` and notes its target. `input` keeps bytes read past its end for the next one.
+priv fn take(seen: std.sync.Mutex<Seen>, n: u64, conn: std.os.Fd, mut input: std.bytes.Bytes, with_body: bool, mut target: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let head_end = loop {
+        let at = std.bytes.find(input, 0, input.len(), b"\r\n\r\n")
+        if at < input.len() { break at + 4 }
+        // One byte at a time leaves the body where it is.
+        if !more(conn, mut input, if with_body { 65536 } else { 1 }) { return false }
+    }
+    let taken = Taken { conn: n, head: input.view_of()[0..head_end].to_vec(), body: [] }
+    let declared = taken.values("content-length")
+    let len = if with_body && declared.len() > 0 { std.num.parse_u64(declared[0]) ?? 0 } else { 0 }
+    while input.len() < head_end + len {
+        if !more(conn, mut input, 65536) { return false }
+    }
+    taken.body = input.view_of()[head_end..head_end + len].to_vec()
+    let rest = input.view_of()[head_end + len..input.len()].to_vec()
+    input.clear()
+    input.push_bytes(rest)
+    let line = taken.line()
+    target = line[(line.find(" ") ?? 0) + 1..line.rfind(" ") ?? line.len()].clone()
+    seen.with { mut s => s.requests.push(taken) }
+    true
+}
+
+/// Reads the body of the request that was recorded last.
+priv fn take_body(seen: std.sync.Mutex<Seen>, conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let len = seen.with { mut s => std.num.parse_u64(s.requests[s.requests.len() - 1].values("content-length")[0]) ?? 0 }
+    let input = std.bytes.Bytes.new()
+    while input.len() < len {
+        if !more(conn, mut input, 65536) { return false }
+    }
+    seen.with { mut s => s.requests[s.requests.len() - 1].body = input.view_of().to_vec() }
+    true
+}
+
+priv fn sip(seen: std.sync.Mutex<Seen>, n: u64, conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.new()
+    let ok = more(conn, mut input, 65536)
+    seen.with { mut s => s.requests.push(Taken { conn: n, head: input.view_of().to_vec(), body: [] }) }
+    ok
+}
+
+/// Reads what `conn` has next, `max` bytes at most. `false` once the client closed.
+priv fn more(conn: std.os.Fd, mut input: std.bytes.Bytes, max: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    ready(conn, .Readable) && (std.sys.Net.recv_upto(conn, mut input, max) ?? 0) > 0
+}
+
+priv fn drain(conn: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.new()
+    while more(conn, mut input, 65536) { input.clear() }
+    true
+}
+
+priv fn send_all(conn: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let at: u64 = 0
+    while at < tx.len() {
+        if !ready(conn, .Writable) { return false }
+        at += std.sys.Net.send_from(conn, tx, at) ?? return false
+    }
+    true
+}
+
+priv fn pour(conn: std.os.Fd, len: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    // Whole periods, so that every block but the last starts at byte 0 of the pattern.
+    let block: Vec<u8> = [pattern(i) for i in 0u64..251 * 256]
+    let sent: u64 = 0
+    while sent < len {
+        let n = std.num.min(block.len(), len - sent)
+        if !send_all(conn, block[0..n]) { return false }
+        sent += n
+    }
+    true
+}
+
+priv fn flood(conn: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let until = std.sync.wait_clock_ns() + LOOPBACK_LIMIT_NS
+    while std.sync.wait_clock_ns() < until && send_all(conn, bytes) {}
+    false
+}
+
+test "the loopback server plays a script and records what it read" {
+    provide { Machine } {
+        with_loopback([[.Take, reply("hi"), .Hold, send("!"), .Drain]]) { lb =>
+            let conn = std.sys.Net.connect(.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), lb.port), .None)?
+            defer fd_close(move conn)
+            std.sys.Net.send(conn, "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc")?
+            let got = std.bytes.Bytes.new()
+            while got.len() < 40 { let _ = std.sys.Net.recv_upto(conn, mut got, 4096)? }
+            assert (got.to_str()?) == "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+            lb.release()
+            got.clear()
+            let _ = std.sys.Net.recv_upto(conn, mut got, 4096)?
+            assert (got.to_str()?) == "!"
+            let all = lb.requests()
+            assert all.len() == 1 && all[0].line() == "POST /x HTTP/1.1" && all[0].body == b"abc"
+            assert lb.connections() == 1
+        }?
+    }
+}

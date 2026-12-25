@@ -1,0 +1,124 @@
+/// Blood's own client layers on top of this package. Each has code of its own for single requests and for batches, so everything here is asked both ways.
+namespace curl
+
+/// The answer to `req`, by itself or in a batch.
+priv fn ask(req: http.ClientRequest, batch: bool) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    if batch { http.Client.execute_all([req.clone()], 0)[0].clone()? } else { http.Client.execute(req)? }
+}
+
+test "Redirects follows, and Bearer's token stays with the server it is for" {
+    provide { Machine, ClientWith(local()), http.Client.Redirects(http.RedirectConfig {}), http.Client.Bearer("secret") } {
+        for batch in [false, true] {
+            with_loopback([[.Take, reply("there"), .Drain]]) { there =>
+                let first = send("HTTP/1.1 307 Temporary Redirect\r\nLocation: /second\r\nContent-Length: 2\r\n\r\nhi")
+                let second = send("HTTP/1.1 303 See Other\r\nLocation: ${there.url("/third")}\r\nContent-Length: 0\r\n\r\n")
+                with_loopback([[.Take, first, .Take, second.clone(), .Drain], [.Take, second, .Drain]]) { here =>
+                    let r = ask(http.ClientRequest.post(here.url("/first")).with_text_body("x"), batch)?
+                    assert r.status == 200 && r.body == b"there"
+                    let hops = here.requests()
+                    assert [t.line() for t in hops] == ["POST /first HTTP/1.1", "POST /second HTTP/1.1"]
+                    for t in hops { assert t.body == b"x" && t.values("authorization") == ["Bearer secret"] }
+                    let last = there.requests()[0].clone()
+                    assert last.line() == "GET /third HTTP/1.1" && last.body.is_empty() && last.values("authorization").is_empty()
+                    // Closing the body of the first answer freed its connection for the next request. Each round of a batch has its own.
+                    assert here.connections() == (if batch { 2 } else { 1 })
+                }?
+            }?
+        }
+    }
+}
+
+test "Retry asks again when no answer or a busy one came, and only if that is safe" {
+    let config = http.RetryConfig.backoff(http.BackoffOptions { attempts: 3, base_ms: 1, jitter: false })
+    provide { Machine, std.sys.Clock.Live, ClientWith(local()), http.Client.Retry(config) } {
+        let busy = send("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        let cut_off = send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab")
+        let cases: Vec<(http.Method, Vec<Act>, str)> = [
+            (.Get, [.Take, busy.clone()], "200"),
+            (.Get, [.Take], "200"),
+            (.Post, [.Take, busy], "503"),
+            (.Post, [.Take], "transport"),
+            // The caller may have used what came of the body.
+            (.Get, [.Take, cut_off], "body"),
+        ]
+        for batch in [false, true] {
+            for (method, first, want) in cases {
+                with_loopback([first.clone(), [.Take, reply("fine"), .Drain]]) { lb =>
+                    let got = match try ask(http.ClientRequest.new(method, lb.url("/")).with_text_body("x"), batch) {
+                        .Ok(r) => "${r.status}"
+                        .Err(e) => kind_of(e)
+                    }
+                    std.test.assert_eq("$method $want", got, want)
+                    assert lb.requests().len() == (if want == "200" { 2 } else { 1 })
+                }?
+            }
+        }
+    }
+}
+
+test "a POST that an old connection may have delivered goes out again only with retry_non_idempotent" {
+    for anyway in [false, true] {
+        let config = http.RetryConfig.backoff(http.BackoffOptions { attempts: 2, base_ms: 1, jitter: false, retry_non_idempotent: anyway })
+        provide { Machine, std.sys.Clock.Live, ClientWith(local()), http.Client.Retry(config) } {
+            for batch in [false, true] {
+                with_loopback([[.Take, reply("a"), .Take], [.Take, reply("b"), .Drain]]) { lb =>
+                    let got = told([second(lb, http.ClientRequest.post(lb.url("/second")).with_text_body("x"), batch)])
+                    std.test.assert_eq("$anyway, $batch", (got, lb.requests().len()), if anyway { (["b"], 3) } else { (["transport"], 2) })
+                }?
+            }
+        }
+    }
+}
+
+test "Decompress asks for compressed bodies and unpacks them as they come" {
+    provide { Machine, ClientWith(local()), http.Client.Decompress(1_000_000) } {
+        let text = std.text.repeat("All work and no play makes Jack a dull boy. ", 5000)
+        let packed = std.compress.gzip.compress(std.bytes.of_str(text))
+        let head = send("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${packed.len()}\r\n\r\n")
+        let half = packed.len() / 2
+        for batch in [false, true] {
+            with_loopback([[.Take, head.clone(), .Send(packed[0..half].to_vec()), .Rest(20), .Send(packed[half..packed.len()].to_vec()), .Drain]]) { lb =>
+                let r = ask(http.ClientRequest.get(lb.url("/")), batch)?
+                assert r.body == std.bytes.of_str(text) && !r.headers.contains("Content-Encoding")
+                assert lb.requests()[0].values("accept-encoding").len() == 1
+            }?
+            // A body that breaks off is no shorter body.
+            with_loopback([[.Take, head.clone(), .Send(packed[0..half].to_vec())]]) { lb =>
+                assert (try ask(http.ClientRequest.get(lb.url("/")), batch)) is .Err(e) && kind_of(e) == "body"
+            }?
+        }
+    }
+}
+
+test "Cookies returns what a server sets, at each step of a redirect" {
+    provide { Machine, std.sys.Clock.Live, std.sys.Random.Live, ClientWith(local()) } {
+        for batch in [false, true] {
+            let jar = std.sync.Shared.new_mutex(http.CookieJar.new()?)
+            defer std.sync.Shared.release_mutex(move jar)
+            provide { http.Client.Cookies(jar), http.Client.Redirects(http.RedirectConfig {}) } {
+                let moved = send("HTTP/1.1 302 Found\r\nLocation: /home\r\nSet-Cookie: id=1; HttpOnly\r\nSet-Cookie: theme=dark\r\nContent-Length: 0\r\n\r\n")
+                with_loopback([[.Take, moved, .Take, reply("home"), .Drain], [.Take, reply("home"), .Drain]]) { lb =>
+                    assert ask(http.ClientRequest.get(lb.url("/login")), batch)?.body == b"home"
+                    assert [t.values("cookie") for t in lb.requests()] == [[], ["id=1; theme=dark"]]
+                }?
+            }
+        }
+    }
+}
+
+test "the layers work together" {
+    let config = http.RetryConfig.backoff(http.BackoffOptions { attempts: 2, base_ms: 1, jitter: false })
+    provide { Machine, std.sys.Clock.Live, ClientWith(local()), http.Client.Decompress(1_000_000), http.Client.Retry(config), http.Client.Redirects(http.RedirectConfig {}), http.Client.Bearer("secret") } {
+        let packed = std.compress.gzip.compress(b"unpacked")
+        for batch in [false, true] {
+            with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${packed.len()}\r\n\r\n"), .Send(packed.clone()), .Drain]]) { there =>
+                let moved = send("HTTP/1.1 302 Found\r\nLocation: ${there.url("/b")}\r\nContent-Length: 0\r\n\r\n")
+                with_loopback([[.Take], [.Take, moved, .Drain]]) { here =>
+                    assert ask(http.ClientRequest.get(here.url("/a")), batch)?.body == b"unpacked"
+                    assert [t.values("authorization") for t in here.requests()] == [["Bearer secret"], ["Bearer secret"]]
+                    assert there.requests()[0].values("authorization").is_empty()
+                }?
+            }?
+        }
+    }
+}

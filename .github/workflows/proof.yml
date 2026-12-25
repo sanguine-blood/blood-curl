@@ -3,51 +3,21 @@ on: push
 permissions:
   contents: read
 jobs:
-  # What the real land job does with its token: fetch, push a ref, delete it. Then it holds a made-up secret in a command line and one in an environment while the other job looks for both.
-  land:
-    runs-on: [self-hosted, linux, x64, homelab-1, ci-proof-blood-curl-land]
-    timeout-minutes: 6
-    permissions:
-      contents: write
-    env:
-      HOME: /nonexistent
-      PATH: /usr/bin:/bin
-      GIT_CONFIG_COUNT: "1"
-      GIT_CONFIG_KEY_0: credential.${{ github.server_url }}.helper
-      GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
-    defaults:
-      run:
-        shell: /bin/bash --noprofile --norc -euo pipefail {0}
-        working-directory: /
-    steps:
-      - name: Push a ref with the write token and take it away again
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          id
-          clone=$(mktemp -d "$RUNNER_TEMP/XXXXXXXXXX")
-          cd "$clone"
-          git clone --quiet --no-tags --single-branch --branch "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
-          ref=refs/proof/$GITHUB_RUN_ID
-          git push --quiet origin "$GITHUB_SHA:$ref"
-          git ls-remote origin "$ref" | grep -F "$GITHUB_SHA"
-          git push --quiet origin ":$ref"
-          jq --version && curl --version | head -1
-          curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN") "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY" | jq -r .full_name
-      - name: Hold made-up secrets while the other job looks for them
-        run: |
-          MADE_UP=marker-of-blood-curl bash -c 'exec -a marker-of-blood-curl sleep 150'
   gates:
     runs-on: [self-hosted, linux, x64, homelab-1, blood-curl-linux]
-    timeout-minutes: 20
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: scripts/probe.sh blood-curl
-      - run: scripts/ci-setup.sh
-      - run: blood check && blood lint && bandage
-      - run: blood test
-      - run: blood test --release
-      - run: blood test --asan
-      - run: blood test --tsan
+      - name: Install Blood and bandage
+        timeout-minutes: 10
+        run: scripts/ci-setup.sh
+      - name: Run the gates
+        timeout-minutes: 27
+        run: |
+          curl --version | head -1; nproc; cat /proc/loadavg
+          time scripts/gates.sh

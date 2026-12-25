@@ -1,0 +1,64 @@
+/// What libcurl is told about TLS. `failure.blood` reads what comes of it.
+namespace curl
+
+/// The names of libcurl's options for one of the two ends that TLS can lead to.
+priv struct TlsOptions {
+    verify_peer: std.ffi.CStr
+    verify_host: std.ffi.CStr
+    version: std.ffi.CStr
+    ciphers: std.ffi.CStr
+    ca_file: std.ffi.CStr
+    ca_path: std.ffi.CStr
+}
+
+priv const SERVER_TLS: TlsOptions = TlsOptions {
+    verify_peer: c"SSL_VERIFYPEER"
+    verify_host: c"SSL_VERIFYHOST"
+    version: c"SSLVERSION"
+    ciphers: c"SSL_CIPHER_LIST"
+    ca_file: c"CAINFO"
+    ca_path: c"CAPATH"
+}
+
+/// For a proxy with an `https` URL.
+priv const PROXY_TLS: TlsOptions = TlsOptions {
+    verify_peer: c"PROXY_SSL_VERIFYPEER"
+    verify_host: c"PROXY_SSL_VERIFYHOST"
+    version: c"PROXY_SSLVERSION"
+    ciphers: c"PROXY_SSL_CIPHER_LIST"
+    ca_file: c"PROXY_CAINFO"
+    ca_path: c"PROXY_CAPATH"
+}
+
+/// Demands a certificate for the right host from an authority that `config` trusts, and a TLS version it accepts. No other request joins the connection if this one is to be `alone`.
+priv fn request_tls(mut t: Transfer, o: TlsOptions, config: Config, alone: bool) needs { Native } fails { Failure } {
+    transfer_number(mut t, o.verify_peer, 1)?
+    transfer_number(mut t, o.verify_host, 2)?
+    let only_13 = config.min_tls is .Tls13
+    if only_13 && version().contains("LibreSSL") {
+        // Apple's libcurl speaks TLS 1.3 but fails when told to insist on it. Offering TLS 1.3's ciphers and no others comes to the same.
+        transfer_text(mut t, o.ciphers, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256")?
+        only_13 = false
+    }
+    // CURL_SSLVERSION_TLSv1_3 or CURL_SSLVERSION_TLSv1_2: the oldest to accept.
+    let versions: i64 = if only_13 { 7 } else { 6 }
+    // CURL_SSLVERSION_MAX_TLSv1_3. There is nothing newer to rule out, but requests share a connection only if they agree on this.
+    if alone { versions += 7 * 65_536 }
+    transfer_number(mut t, o.version, versions)?
+    if config.ca_file is .Some(path) {
+        transfer_text(mut t, o.ca_file, path)?
+        // On most Linux systems libcurl also looks in a directory of the system's authorities.
+        transfer_unset(mut t, o.ca_path)?
+        option_check(Native.transfer_shun_system(t.raw), c"SSL_CTX_FUNCTION")?
+    }
+}
+
+/// Sets the client certificate. A proxy does not get to see it.
+priv fn request_identity(mut t: Transfer, config: Config) needs { Native } fails { Failure } {
+    if config.identity is .Some(id) {
+        transfer_text(mut t, c"SSLCERT", id.cert_file)?
+        transfer_text(mut t, c"SSLKEY", id.key_file)?
+        // Without this, a key that needs a password makes the TLS library ask for it on the terminal.
+        transfer_text(mut t, c"KEYPASSWD", "")?
+    }
+}

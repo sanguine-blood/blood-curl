@@ -1,0 +1,55 @@
+/// An `http.Client` on the system's libcurl: the operating system's TLS, HTTP/2 and certificate store behind the same service that Blood's own clients provide.
+///
+/// Provide [[Host]] to make requests with the strict defaults, or [[System]] and [[ClientWith]] a [[Config]] of your own.
+namespace curl
+
+/// The default `User-Agent`. scripts/gates.sh checks its version against package.blood.
+priv const USER_AGENT: str = "blood-curl/0.1.0"
+
+/// How a client connects. The defaults are strict: `https` only, public addresses only, no proxy.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    /// Allows cleartext `http://` requests, which otherwise fail with `RequestError.Insecure`.
+    pub allow_http: bool = false
+    /// Allows connecting to addresses that are not public, such as `127.0.0.1` or `10.0.0.1`.
+    pub allow_private_ips: bool = false
+    /// The proxies to go through.
+    pub proxy: Proxy = Proxy.none()
+    /// A PEM file of certificate authorities to trust in place of the system's.
+    pub ca_file: Option<str> = .None
+    /// The client certificate to present to servers that ask for one.
+    pub identity: Option<Identity> = .None
+    /// The oldest TLS version to accept.
+    pub min_tls: TlsVersion = .Tls12
+    /// The versions of HTTP to speak.
+    pub http_version: HttpVersion = .Auto
+    /// The `User-Agent` of requests that do not set their own. Empty sends none.
+    pub user_agent: str = USER_AGENT
+    /// How many idle connections to keep for reuse, over all servers together.
+    pub max_idle: u32 = 16
+}
+
+/// The strict defaults.
+pub fn Config.default() -> Config { Config {} }
+
+/// A client certificate and its private key, as paths of PEM files.
+@derive(std.Eq, std.Show)
+pub struct Identity {
+    /// The certificate.
+    pub cert_file: str
+    /// Its private key. One that needs a password cannot be used.
+    pub key_file: str
+}
+
+/// For [[Config]]'s `min_tls`.
+@derive(std.Eq, std.Show, Copy)
+pub enum TlsVersion { Tls12, Tls13 }
+
+/// For [[Config]]'s `http_version`.
+@derive(std.Eq, std.Show, Copy)
+pub enum HttpVersion {
+    /// HTTP/2 when the server offers it over TLS, otherwise HTTP/1.1.
+    Auto
+    /// HTTP/1.1 only.
+    Http1
+}

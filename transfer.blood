@@ -1,0 +1,75 @@
+namespace curl
+
+/// Body bytes that may wait for a slow reader before the server is made to wait too.
+priv const HIGH_WATER: u64 = 262_144
+/// The most bytes of header lines accepted in a response, interim heads and trailers included.
+priv const HEAD_MAX: u64 = 262_144
+
+/// One curl easy handle: a request and what has come back for it.
+priv linear struct Transfer { raw: TransferRef }
+
+priv fn transfer_open() -> Transfer needs { Native } fails { Failure } {
+    Transfer { raw: Native.transfer_new(HIGH_WATER, HEAD_MAX) ?? fail .Request(.Transport { detail: "no memory left for libcurl" }) }
+}
+
+priv fn transfer_close(move t: Transfer) needs { Native } {
+    let Transfer { raw } = move t
+    Native.transfer_free(raw)
+}
+
+/// Fails the request when curl refuses an option, naming it, since carrying on could mean an unverified connection.
+priv fn option_check(code: i32, name: std.ffi.CStr) needs { Native } fails { Failure } {
+    if code != 0 { fail .Request(.Transport { detail: "libcurl refused CURLOPT_${name.to_str() ?? ""}: ${Native.option_error(code).to_str() ?? ""}" }) }
+}
+
+/// Sets a number option by the name libcurl documents, without `CURLOPT_`.
+priv fn transfer_number(mut t: Transfer, name: std.ffi.CStr, value: i64) needs { Native } fails { Failure } {
+    option_check(Native.transfer_set_number(t.raw, name, value), name)?
+}
+
+/// Sets a text option the same way.
+priv fn transfer_text(mut t: Transfer, name: std.ffi.CStr, value: [u8]) needs { Native } fails { Failure } {
+    option_check(Native.transfer_set_text(t.raw, name, value), name)?
+}
+
+/// Takes a text option back to nothing, for when curl's own default is unwanted.
+priv fn transfer_unset(mut t: Transfer, name: std.ffi.CStr) needs { Native } fails { Failure } {
+    option_check(Native.transfer_unset(t.raw, name), name)?
+}
+
+/// Adds a header line in curl's notation, where `Name;` sends an empty value and `Name:` keeps curl from sending its own.
+priv fn transfer_header(mut t: Transfer, line: [u8]) needs { Native } fails { Failure } {
+    option_check(Native.transfer_add_header(t.raw, line), c"HTTPHEADER")?
+}
+
+priv fn transfer_upload(mut t: Transfer, body: [u8]) needs { Native } fails { Failure } {
+    option_check(Native.transfer_set_upload(t.raw, body), c"POSTFIELDS")?
+}
+
+priv fn transfer_start(mut t: Transfer, mut e: Engine) needs { Native } fails { Failure } {
+    let code = Native.transfer_start(t.raw, e.raw)
+    if code != 0 { fail .Request(.Transport { detail: "libcurl would not start: ${Native.engine_error(code).to_str() ?? ""}" }) }
+}
+
+priv fn transfer_look(t: Transfer) -> Progress needs { Native } {
+    let p = Progress {}
+    Native.transfer_look(t.raw, mut p)
+    p
+}
+
+/// Takes the final head out: its status line and header lines as they arrived.
+priv fn transfer_head(mut t: Transfer, len: u64) -> Vec<u8> needs { Native } {
+    let head = Vec.filled(len, 0u8)
+    let _ = Native.transfer_take_head(t.raw, mut head)
+    head
+}
+
+/// Takes up to `max` body bytes out.
+priv fn transfer_read(mut t: Transfer, max: u64) -> Vec<u8> needs { Native } {
+    let data = Vec.filled(std.num.min(max, transfer_look(t).waiting), 0u8)
+    let _ = Native.transfer_read(t.raw, mut data)
+    data
+}
+
+/// What curl says about how the transfer ended. It can quote a proxy's password, which [[failure_of]] sees to.
+priv fn transfer_message(t: Transfer) -> str needs { Native } { outside(Native.transfer_error(t.raw).to_str() ?? "unreadable message") }

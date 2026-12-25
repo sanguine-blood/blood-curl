@@ -1,0 +1,164 @@
+namespace curl
+
+/// Everything one provided client owns: its open responses and its idle engines.
+priv linear struct Store {
+    /// Marks the handles this client gives out, so that it knows its own.
+    mint: http.BodyMintCap
+    slots: Vec<Slot>
+    /// Slots that can be used again.
+    free: Vec<u32>
+    pool: Pool
+}
+
+/// The place of one open response. `gen` changes when the slot is freed, so that an old handle never reaches its next user.
+priv linear struct Slot { gen: u32, state: SlotState }
+
+priv linear enum SlotState {
+    Free
+    /// A call has the exchange and will put it back.
+    Busy
+    Open { exchange: Exchange }
+    /// The transfer failed and is gone. Reads repeat why until the handle is closed.
+    Failed { error: http.ClientError }
+}
+
+priv fn store_new(config: Config) -> std.sync.Mutex<Store> needs { Native } {
+    Native.client_open()
+    std.sync.Mutex.new(Store { mint: http.next_client_issuer(), slots: Vec.new_linear(), free: [], pool: pool_new(config.max_idle) })
+}
+
+/// Frees everything, open responses included.
+priv fn store_close(move store: std.sync.Mutex<Store>) needs { Native, std.sys.Poll } {
+    let Store { slots, pool, .. } = std.sync.Mutex.into_inner(move store)
+    slots.drain_with { move s =>
+        let Slot { state, .. } = move s
+        state_close(move state)
+    }
+    pool_close(move pool)
+    Native.client_close()
+}
+
+priv fn state_close(move s: SlotState) needs { Native, std.sys.Poll } {
+    match move s {
+        .Open { exchange } => exchange_close(move exchange)
+        .Free | .Busy | .Failed { .. } => ()
+    }
+}
+
+/// An idle engine already connected to `origin`, or a new one.
+priv fn store_engine(store: std.sync.Mutex<Store>, origin: str) -> Engine needs { Native, std.sys.Poll } fails { Failure } {
+    let expired = Vec.new_linear<Idle>()
+    let found = store.with { mut s => pool_take(mut s.pool, origin, Native.uptime_ns(), mut expired) }
+    expired.drain_with { move i => idle_close(move i) }
+    match move found {
+        .Some(engine) => move engine
+        .None => engine_open()?
+    }
+}
+
+/// Ends an exchange and keeps its engine for later, if the connection allows it.
+priv fn store_finish(store: std.sync.Mutex<Store>, move x: Exchange) needs { Native, std.sys.Poll } {
+    let origin = http.origin(x.flight.target)
+    let .Some(engine) = exchange_finish(move x) else { return }
+    let expired = Vec.new_linear<Idle>()
+    store.with { mut s => pool_put(mut s.pool, move engine, origin, Native.uptime_ns(), mut expired) }
+    expired.drain_with { move i => idle_close(move i) }
+}
+
+/// Files an exchange away and makes the handle for it.
+priv fn store_add(store: std.sync.Mutex<Store>, move x: Exchange) -> http.BodyHandle needs { Native, std.sys.Poll } {
+    let (handle, old) = store.with { mut s =>
+        if s.free.try_pop() is .Some(at) {
+            let slot = at.to_u64()
+            let old = std.mem.replace(mut s.slots[slot].state, .Open { exchange: move x })
+            (http.BodyHandle.mint(s.mint, at, s.slots[slot].gen), move old)
+        } else {
+            s.slots.push_linear(Slot { gen: 1, state: .Open { exchange: move x } })
+            (http.BodyHandle.mint(s.mint, (s.slots.len() - 1).to_u32(), 1), SlotState.Free)
+        }
+    }
+    state_close(move old)
+    handle
+}
+
+/// Whether `(slot, gen)` names a response that is still open.
+priv fn store_holds(s: Store, slot: u32, gen: u32) -> bool {
+    let i = slot.to_u64()
+    i < s.slots.len() && s.slots[i].gen == gen
+}
+
+priv fn stale_handle() -> http.ClientError { http.invalid_body_handle_error(.Get, "", "body handle is invalid or already closed") }
+
+priv fn foreign_handle() -> http.ClientError { http.invalid_body_handle_error(.Get, "", "body handle belongs to a different http.Client provider") }
+
+/// Takes the exchange out of its slot for one call, or says why there is none.
+priv fn store_take(store: std.sync.Mutex<Store>, slot: u32, gen: u32) -> Result<Exchange, http.ClientError> {
+    store.with { mut s =>
+        let i = slot.to_u64()
+        if !store_holds(s, slot, gen) {
+            Result.Err(stale_handle())
+        } else if s.slots[i].state is .Failed { error } {
+            .Err(error.clone())
+        } else {
+            match std.mem.replace(mut s.slots[i].state, .Busy) {
+                .Open { exchange } => .Ok(move exchange)
+                .Free | .Busy | .Failed { .. } => .Err(stale_handle())
+            }
+        }
+    }
+}
+
+/// Puts a slot into `state` at the end of a call, which had its handle to itself.
+priv fn store_put(store: std.sync.Mutex<Store>, slot: u32, move state: SlotState) needs { Native, std.sys.Poll } {
+    let old = store.with { mut s => std.mem.replace(mut s.slots[slot.to_u64()].state, move state) }
+    state_close(move old)
+}
+
+/// The next body bytes of the response behind `handle`.
+priv fn store_read(store: std.sync.Mutex<Store>, handle: http.BodyHandle, max: u64) -> http.ClientBodyChunk needs { Native, std.sys.Poll } fails { http.ClientError } {
+    let .Some((slot, gen)) = http.BodyHandle.parts(store.with { mut s => s.mint }, handle) else { fail foreign_handle() }
+    let x = match store_take(store, slot, gen) {
+        .Ok(x) => move x
+        .Err(e) => fail e
+    }
+    match try exchange_read(mut x, max) {
+        .Ok(chunk) => {
+            store_put(store, slot, .Open { exchange: move x })
+            chunk
+        }
+        .Err(f) => {
+            // Cancelling a call undoes nothing, and there is no wait left that it could end.
+            let stays = f is .Request { kind: .Cancelled } && flight_over(x.flight)
+            let error = failure_error(move f, x.flight.method, x.flight.url, x.flight.status)
+            if stays {
+                store_put(store, slot, .Open { exchange: move x })
+            } else {
+                exchange_close(move x)
+                store_put(store, slot, .Failed { error: error.clone() })
+            }
+            fail error
+        }
+    }
+}
+
+/// Spends `handle` and frees what is behind it.
+priv fn store_drop(store: std.sync.Mutex<Store>, move handle: http.BodyHandle) needs { Native, std.sys.Poll } fails { http.ClientError } {
+    let .Some((slot, gen)) = http.BodyHandle.unpack(store.with { mut s => s.mint }, move handle) else { fail foreign_handle() }
+    let old: Option<SlotState> = store.with { mut s =>
+        if store_holds(s, slot, gen) {
+            let i = slot.to_u64()
+            s.slots[i].gen = if gen == std.u32.MAX { 1 } else { gen + 1 }
+            s.free.push(slot)
+            Option.Some(std.mem.replace(mut s.slots[i].state, .Free))
+        } else {
+            .None
+        }
+    }
+    match move old {
+        .Some(state) => match move state {
+            .Open { exchange } => store_finish(store, move exchange)
+            .Free | .Busy | .Failed { .. } => ()
+        }
+        .None => fail stale_handle()
+    }
+}

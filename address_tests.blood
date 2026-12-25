@@ -1,0 +1,112 @@
+/// Addresses that only a client with `allow_private_ips` may reach.
+namespace curl
+
+/// The blocks that upstream's table is made of, and then ours.
+priv const PRIVATE: [str; 33] = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3", "::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64",
+    "2001::/32", "2001:2::/48", "2001:10::/28", "2001:20::/28", "2001:db8::/32", "2002::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+    "100:0:0:1::/64", "3fff::/20", "5f00::/16",
+]
+
+/// Whether the shim calls an address private, after checking that [[is_private]] does the same.
+priv fn verdict4(bits: u32) -> bool needs { Native, std.test.Asserts } {
+    let ip = std.sys.Ipv4Addr.from_bits(bits)
+    let ours = Native.address_private(ip.octets()[0..4])
+    std.test.assert_eq(ip.text(), ours, is_private(ip.text()))
+    ours
+}
+
+priv fn verdict6(hi: u64, lo: u64) -> bool needs { Native, std.test.Asserts } {
+    let bytes: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut bytes, 0, hi)
+    std.bytes.store_u64_be_slice(mut bytes, 8, lo)
+    let ip = std.sys.Ipv6Addr.from_octets(bytes)
+    let ours = Native.address_private(bytes[0..16])
+    std.test.assert_eq(ip.text(), ours, is_private(ip.text()))
+    ours
+}
+
+test "the shim calls the same addresses private as http.ClientFetch does, and three blocks more" {
+    // Once upstream knows them, ours can go.
+    for ip in ["100:0:0:1::1", "3fff::1", "5f00::1"] { assert is_private(ip) && !http.is_private(ip) }
+    provide { Native } {
+        for text in PRIVATE {
+            let b = block_parse(text) ?? Block { hi: 1, lo: 1, bits: 128 }
+            // On both sides of the first address and of the last.
+            if text.contains(".") {
+                let first = b.lo.to_u32()
+                let last = first | (std.u32.MAX >> (b.bits - 96).to_u32())
+                assert verdict4(first) && verdict4(last)
+                for beside in [first.wrapping_sub(1), last.wrapping_add(1)] { let _ = verdict4(beside) }
+            } else {
+                let last_hi = if b.bits < 64 { b.hi | (std.u64.MAX >> b.bits.to_u32()) } else { b.hi }
+                let last_lo = if b.bits <= 64 { std.u64.MAX } else { b.lo | (std.u64.MAX >> (b.bits - 64).to_u32()) }
+                assert verdict6(b.hi, b.lo) && verdict6(last_hi, last_lo)
+                let _ = verdict6(if b.lo == 0 { b.hi.wrapping_sub(1) } else { b.hi }, b.lo.wrapping_sub(1))
+                let _ = verdict6(if last_lo == std.u64.MAX { last_hi.wrapping_add(1) } else { last_hi }, last_lo.wrapping_add(1))
+            }
+        }
+        // Would find most blocks that a later release of upstream's adds.
+        for i in 0u32..65536 {
+            let _ = verdict4(i << 16)
+            let _ = verdict6(i.to_u64() << 48, 1)
+        }
+        assert Native.address_private([]) && Native.address_private([8, 8, 8, 8, 8])
+    }
+}
+
+test "a block has the addresses that share its prefix" {
+    let cases: Vec<(str, str, bool)> = [
+        ("10.0.0.0/8", "10.255.255.255", true),
+        ("10.0.0.0/8", "11.0.0.0", false),
+        ("10.1.2.3", "10.1.2.3", true),
+        ("10.1.2.3", "10.1.2.2", false),
+        ("10.1.2.3/32", "10.1.2.2", false),
+        ("10.1.2.2/31", "10.1.2.3", true),
+        ("0.0.0.0/0", "8.8.8.8", true),
+        ("0.0.0.0/0", "2606:4700::1", false),
+        ("10.0.0.0/8", "::ffff:10.1.1.1", true),
+        ("fe80::/10", "febf::1", true),
+        ("fe80::/10", "fec0::1", false),
+        ("2001:db8::/64", "2001:db8::ffff:0:0:1", true),
+        ("2001:db8::/65", "2001:db8::ffff:0:0:1", false),
+        ("::/0", "10.1.1.1", true),
+        ("[::1]", "::1", true),
+    ]
+    for (block, ip, want) in cases {
+        let has = if block_parse(block) is .Some(b) && block_parse(ip) is .Some(i) { block_has(b, i) } else { !want }
+        std.test.assert_eq("$block $ip", has, want)
+    }
+    for bad in ["", "/8", "a.test", "10.0.0.0/", "10.0.0.0/33", "10.0.0.0/x", "::/129", "10.0.0.0/8/8", "10.1", "fe80::1%en0", "[::1", "10.0.0.0/-1"] {
+        std.test.assert_eq(bad, block_parse(bad) is .None, true)
+    }
+}
+
+/// Settings for a client that may use `http`, but only on public addresses.
+priv fn public_only() -> Config { Config { allow_http: true } }
+
+test "a private address in a URL is refused in the words of http.ClientFetch" {
+    provide { Machine, ClientWith(public_only()) } {
+        with_loopback([[.Drain]]) { lb =>
+            for ip in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "[::1]", "[::ffff:10.0.0.1]", "[64:ff9b::a00:1]", "[2002:a00:1::]", "[fd00::1]", "[5f00::1]"] {
+                for scheme in ["http", "https"] {
+                    assert refusal(http.ClientRequest.get("$scheme://$ip:${lb.port}/")) == .Some(.Connect { detail: "private address ${unbracket(ip)} for $ip is not allowed" })
+                }
+            }
+            assert lb.connections() == 0
+        }?
+    }
+}
+
+test "a name is refused when the address it leads to is dialled" {
+    provide { Machine, ClientWith(public_only()) } {
+        with_loopback([[.Drain]]) { lb =>
+            for scheme in ["http", "https"] {
+                assert refusal(http.ClientRequest.get("$scheme://localhost:${lb.port}/")) is .Some(.Connect { detail })
+                    && detail.starts_with("private address ") && detail.ends_with("1 for localhost is not allowed")
+            }
+            assert lb.connections() == 0
+        }?
+    }
+}

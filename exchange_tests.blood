@@ -1,0 +1,170 @@
+/// Tests that look inside an exchange, at what no caller can see: how much it holds and how often it works.
+namespace curl
+
+/// Opens an exchange for a GET of `u` on an engine of its own. It gives up after 20 seconds, so that a broken build fails here and not in the runner.
+priv fn start(u: http.Url, connect_ms: u64 = 5000) -> Exchange needs { Native, std.sys.Poll } fails { Failure } {
+    let req = http.ClientRequest.get(http.url_text(u)).with_timeout(.{ connect_ms, ..OFF })
+    let (x, head) = exchange_open(engine_open()?, req, u, local(), limit_in(20_000, .Total))?
+    let Head { .. } = move head
+    move x
+}
+
+/// Lets `t`, which was started on `e`, come to its end.
+priv fn run_out(mut e: Engine, t: Transfer) needs { Native, std.sys.Poll } fails { Failure } {
+    let until = limit_in(10_000, .Total)
+    engine_turn(mut e)?
+    while transfer_look(t).done == 0 {
+        engine_wait(mut e, until)?
+        engine_turn(mut e)?
+    }
+}
+
+/// Lets the body come in until `n` bytes of it are waiting.
+priv fn fill(mut x: Exchange, n: u64) needs { Native, std.sys.Poll } fails { Failure } {
+    while transfer_look(x.flight.transfer).waiting < n {
+        engine_wait(mut x.engine, x.flight.total)?
+        engine_turn(mut x.engine)?
+    }
+}
+
+test "a server with a slow reader is held back, and nothing is lost" {
+    provide { Machine } {
+        assert HIGH_WATER == 256 * 1024
+        let len: u64 = 64 * 1024 * 1024
+        // One write of curl's can go over the mark.
+        let most = HIGH_WATER + 16_384
+        with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nContent-Length: $len\r\n\r\n"), .Pour(len), .Drain]]) { lb =>
+            let x = start(http.parse_url(lb.url("/"))?)?
+            defer exchange_close(move x)
+            fill(mut x, HIGH_WATER)?
+            // Goes on without taking a byte out, for long enough that the server could send a lot more.
+            let idle = limit_in(200, .Idle)
+            while (try engine_wait(mut x.engine, idle)) is .Ok { engine_turn(mut x.engine)? }
+            let full = transfer_look(x.flight.transfer)
+            assert full.waiting >= HIGH_WATER && full.waiting <= most
+
+            let block: Vec<u8> = [pattern(i) for i in 0u64..251 + 100_000]
+            let got: u64 = 0
+            loop {
+                let chunk = exchange_read(mut x, 100_000)?
+                let from = got % 251
+                // `==` goes byte by byte, which takes seconds under the thread sanitizer.
+                assert std.bytes.eq(chunk.data, block[from..from + chunk.data.len()])
+                got += chunk.data.len()
+                if chunk.done { break }
+            }
+            assert got == len && transfer_look(x.flight.transfer).peak <= most
+        }?
+    }
+}
+
+test "waiting for a stalled server is not work" {
+    provide { Machine } {
+        with_loopback([[.Take, .Rest(500), send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"), .Rest(500), send("ab"), .Drain]]) { lb =>
+            let x = start(http.parse_url(lb.url("/"))?)?
+            defer exchange_close(move x)
+            let opened = x.engine.turns
+            assert exchange_read(mut x, 10)?.data == b"ab"
+            assert opened <= 12 && x.engine.turns - opened <= 4
+        }?
+        // libcurl's limit for connecting passes in the middle of this wait, and is then the last of its timers to go off.
+        with_loopback([[.Take, .Rest(2300), send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), .Drain]]) { lb =>
+            let x = start(http.parse_url(lb.url("/"))?, 1000)?
+            defer exchange_close(move x)
+            assert x.engine.turns <= 12
+        }?
+        // A wait after the server was held back and let go again.
+        let len = HIGH_WATER + 100_000
+        with_loopback([[.Take, send("HTTP/1.1 200 OK\r\n\r\n"), .Pour(len), .Rest(500), send("x"), .Drain]]) { lb =>
+            let x = start(http.parse_url(lb.url("/"))?)?
+            defer exchange_close(move x)
+            fill(mut x, HIGH_WATER)?
+            let got: u64 = 0
+            while got < len { got += exchange_read(mut x, len)?.data.len() }
+            let before = x.engine.turns
+            assert exchange_read(mut x, 10)?.data == b"x"
+            assert x.engine.turns - before <= 4
+        }?
+    }
+}
+
+test "a body that is already here is not read once the scope is cancelled or the total has passed" {
+    provide { Machine } {
+        with_loopback([answers(1)]) { lb =>
+            let x = start(http.parse_url(lb.url("/"))?)?
+            defer exchange_close(move x)
+            fill(mut x, 2)?
+            let cancelled = scope {
+                std.tasks.scope_token().cancel()
+                try exchange_read(mut x, 10)
+            }
+            assert cancelled is .Err(.Request { kind: .Cancelled })
+            x.flight.total = .Some(Limit { at_ns: 1, phase: .Total })
+            assert (try exchange_read(mut x, 10)) is .Err(.Request { kind: .Timeout { phase: .Total } })
+        }?
+    }
+}
+
+test "an answer that was read to its end stays so, past the total and after a cancelled read" {
+    provide { Machine } {
+        // After a 101, libcurl waits for more, which is no body.
+        for (answer, kept) in [(reply("hi"), 1u64), (send("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nhi"), 0)] {
+            let store = store_new(local())
+            defer store_close(move store)
+            with_loopback([[.Take, answer.clone(), .Drain]]) { lb =>
+                let x = start(http.parse_url(lb.url("/"))?)?
+                while (try exchange_read(mut x, 100)) is .Ok(chunk) && !chunk.done {}
+                x.flight.total = .Some(Limit { at_ns: 1, phase: .Total })
+                let handle = store_add(store, move x)
+                let late = try store_read(store, handle, 100)
+                let cancelled = scope {
+                    std.tasks.scope_token().cancel()
+                    try store_read(store, handle, 100)
+                }
+                let again = try store_read(store, handle, 100)
+                store_drop(store, move handle)?
+                assert cancelled is .Err(e) && kind_of(e) == "RequestError.Cancelled"
+                for r in [late, again] { assert r is .Ok(chunk) && chunk == http.ClientBodyChunk { done: true } }
+                // The connection is as good as before, too.
+                assert store.with { mut s => s.pool.idle.len() } == kept
+            }?
+        }
+    }
+}
+
+/// Why there is no head, if there is none, once `limit` is the one that counts.
+priv fn no_head(mut x: Exchange, limit: Option<Limit>) -> Option<Failure> needs { Native, std.sys.Poll } {
+    x.flight.limit = limit
+    match try exchange_head(mut x, local()) {
+        .Ok(head) => {
+            let Head { .. } = move head
+            .None
+        }
+        .Err(f) => .Some(move f)
+    }
+}
+
+test "a timeout of libcurl's own counts as ours only once our limit has passed" {
+    provide { Machine } {
+        // This server never answers the TLS greeting.
+        with_loopback([[.Drain]]) { lb =>
+            let u = http.Url { scheme: .Https, host: "127.0.0.1", port: lb.port, target: "/" }
+            let passed = Limit { at_ns: 1, phase: .Connect }
+            let flight = flight_new(http.ClientRequest.get(http.url_text(u)), u, local(), .Some(passed), .None)?
+            let engine = match try engine_open() {
+                .Ok(e) => move e
+                .Err(f) => {
+                    flight_close(move flight)
+                    fail f
+                }
+            }
+            let x = Exchange { engine, flight }
+            defer exchange_close(move x)
+            transfer_start(mut x.flight.transfer, mut x.engine)?
+            // libcurl was told a limit that is one second away.
+            run_out(mut x.engine, x.flight.transfer)?
+            assert no_head(mut x, limit_in(10_000, .Total)) is .Some(.Request { kind: .Connect { .. } })
+            assert no_head(mut x, .Some(passed)) is .Some(.Request { kind: .Timeout { phase: .Connect } })
+        }?
+    }
+}

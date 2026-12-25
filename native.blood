@@ -1,0 +1,67 @@
+/// The C side, in `c/`: see `c/shim.h` for what each call promises.
+namespace curl
+
+/// A `bc_engine *`.
+@derive(Copy) @repr(transparent)
+priv struct EngineRef { priv raw: u64 }
+
+/// A `bc_transfer *`.
+@derive(Copy) @repr(transparent)
+priv struct TransferRef { priv raw: u64 }
+
+/// `bc_progress`.
+@derive(Copy) @repr(C)
+priv struct Progress {
+    waiting: u64 = 0
+    peak: u64 = 0
+    head_len: u64 = 0
+    verify: i64 = 0
+    code: i32 = 0
+    sent: u8 = 0
+    head: u8 = 0
+    done: u8 = 0
+    kept: u8 = 0
+    reused: u8 = 0
+    fault: u8 = 0
+    written: u8 = 0
+    shares: u8 = 0
+    torn: u8 = 0
+}
+
+/// The C functions this package is built on, which [[System]] and [[Host]] provide. Nothing outside the package can call them.
+pub shareable extern service Native {
+    priv fn version() -> std.ffi.CStr = "blood_curl_version";
+    priv fn version_number() -> u32 = "blood_curl_version_number";
+    priv fn uptime_ns() -> u64 = "blood_curl_uptime_ns";
+    priv fn client_open() = "blood_curl_client_open";
+    priv fn client_close() = "blood_curl_client_close";
+    priv fn engine_new() -> Option<EngineRef> = "blood_curl_engine_new";
+    priv fn engine_free(e: EngineRef) = "blood_curl_engine_free";
+    priv fn engine_host_limit(e: EngineRef, n: u32) -> i32 = "blood_curl_engine_host_limit";
+    priv fn engine_queue(e: EngineRef) -> i32 = "blood_curl_engine_queue";
+    priv fn engine_turn(e: EngineRef) -> i32 = "blood_curl_engine_turn";
+    priv fn engine_sound(e: EngineRef) -> bool = "blood_curl_engine_sound";
+    priv fn engine_due(e: EngineRef) -> u64 = "blood_curl_engine_due";
+    priv fn engine_error(code: i32) -> std.ffi.CStr = "blood_curl_engine_error";
+    priv fn transfer_new(high_water: u64, head_max: u64) -> Option<TransferRef> = "blood_curl_transfer_new";
+    priv fn transfer_free(t: TransferRef) = "blood_curl_transfer_free";
+    priv fn transfer_set_number(t: TransferRef, name: std.ffi.CStr, value: i64) -> i32 = "blood_curl_transfer_set_number";
+    priv fn transfer_set_text(t: TransferRef, name: std.ffi.CStr, text: [u8]) -> i32 = "blood_curl_transfer_set_text";
+    priv fn transfer_unset(t: TransferRef, name: std.ffi.CStr) -> i32 = "blood_curl_transfer_unset";
+    priv fn transfer_add_header(t: TransferRef, line: [u8]) -> i32 = "blood_curl_transfer_add_header";
+    priv fn transfer_set_upload(t: TransferRef, bytes: [u8]) -> i32 = "blood_curl_transfer_set_upload";
+    priv fn transfer_send_once(t: TransferRef, tls: bool) = "blood_curl_transfer_send_once";
+    priv fn transfer_start(t: TransferRef, e: EngineRef) -> i32 = "blood_curl_transfer_start";
+    priv fn transfer_look(t: TransferRef, mut out: Progress) = "blood_curl_transfer_look";
+    priv fn transfer_take_head(t: TransferRef, mut out: [u8]) -> u64 = "blood_curl_transfer_take_head";
+    priv fn transfer_read(t: TransferRef, mut out: [u8]) -> u64 = "blood_curl_transfer_read";
+    priv fn transfer_error(t: TransferRef) -> std.ffi.CStr = "blood_curl_transfer_error";
+    priv fn option_error(code: i32) -> std.ffi.CStr = "blood_curl_option_error";
+    priv fn address_private(address: [u8]) -> bool = "blood_curl_address_private";
+    priv fn transfer_public_only(t: TransferRef, proxy: [u8], port: u16) = "blood_curl_transfer_public_only";
+    priv fn transfer_refused(t: TransferRef) -> std.ffi.CStr = "blood_curl_transfer_refused";
+    priv fn transfer_shun_system(t: TransferRef) -> i32 = "blood_curl_transfer_shun_system";
+}
+
+/// The libcurl in use and the libraries behind it, such as `libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12 nghttp2/1.68.1`.
+pub fn version() -> str needs { Native } { Native.version().to_str() ?? "" }

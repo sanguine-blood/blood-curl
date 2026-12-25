@@ -1,0 +1,336 @@
+/// When a connection is used again, and when it is not.
+namespace curl
+
+test "the next request to the same server reuses its connection" {
+    provide { Machine, ClientWith(local()) } {
+        let chunked = send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+        let empty = send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+        with_loopback([[.Take, reply("a"), .Take, chunked, .Take, empty, .Take, send("HTTP/1.1 204 No Content\r\n\r\n"), .Take, reply("b"), .Drain]]) { lb =>
+            assert http.Client.get(lb.url("/"))?.body == b"a"
+            assert http.Client.execute(http.ClientRequest.post(lb.url("/")).with_text_body("x"))?.body == b"hi"
+            assert http.Client.head(lb.url("/"))?.body.is_empty()
+            assert http.Client.delete(lb.url("/"))?.status == 204
+            assert http.Client.get(lb.url("/"))?.body == b"b"
+            assert lb.connections() == 1
+        }?
+    }
+}
+
+/// Sends a GET and then `req` on the same connection, one by one or as a batch. The answer to `req`.
+priv fn second(lb: Loopback, move req: http.ClientRequest, batch: bool) -> Result<http.ClientResponse, http.ClientError> needs { http.Client } {
+    let first = http.ClientRequest.get(lb.url("/first"))
+    if batch { return http.Client.execute_all([first, req], 1)[1].clone() }
+    let _ = try http.Client.execute(first)
+    try http.Client.execute(req)
+}
+
+test "a connection that a server closed while it was idle is replaced, whatever the request" {
+    provide { Machine, ClientWith(local()) } {
+        for size in [0u64, 10, 5_000_000] {
+            with_loopback([[.Take, reply("a")], [.Take, reply("b"), .Drain]]) { lb =>
+                assert http.Client.get(lb.url("/"))?.body == b"a" && lb.closes(1)
+                let next = http.Client.execute(http.ClientRequest.post(lb.url("/")).with_bytes_body(Vec.filled(size, 7u8)))?
+                assert next.body == b"b" && lb.connections() == 2
+                assert lb.requests().len() == 2 && lb.requests()[1].body.len() == size
+            }?
+        }
+        // In a batch, another server keeps the last request waiting until then.
+        with_loopback([[.Take, reply("a")], [.Take, reply("c"), .Drain]]) { lb =>
+            with_loopback([held_echoes(1)]) { other =>
+                let reqs = [http.ClientRequest.get(lb.url("/")), http.ClientRequest.get(other.url("/b")), http.ClientRequest.post(lb.url("/")).with_text_body("x")]
+                scope {
+                    let batch = fork { told(http.Client.execute_all(reqs, 1)) }
+                    let closed = lb.closes(1)
+                    other.release()
+                    assert std.tasks.Task.join_ok(move batch) == ["a", "/b", "c"] && closed
+                }
+                assert lb.connections() == 2 && lb.requests().len() == 2
+            }?
+        }?
+    }
+}
+
+test "a second try has only what is left of the total" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, reply("a"), .Take, .Rest(600)], [.Take, .Rest(600), reply("b"), .Drain]]) { lb =>
+            let _ = http.Client.get(lb.url("/"))?
+            assert told([try http.Client.execute(http.ClientRequest.get(lb.url("/")).with_timeout(.{ total_ms: 900, ..OFF }))]) == ["timeout ${http.TimeoutPhase.Total}"]
+        }?
+    }
+}
+
+test "what an old connection may have delivered is sent again only if that does no harm" {
+    provide { Machine, ClientWith(local()) } {
+        let methods: Vec<http.Method> = [.Post, .Patch, .Get, .Put]
+        // The server takes the request whole, only its head, or nothing, and hangs up without a word.
+        for (how, end, seen) in [("whole", Act.Take, 1u64), ("its head", .TakeHead, 1), ("nothing", .Notice, 0)] {
+            for m in methods {
+                for size in [10u64, 5_000_000] {
+                    for batch in [false, true] {
+                        with_loopback([[.Take, reply("a"), end.clone()], [.Take, reply("b"), .Drain]]) { lb =>
+                            let answer = second(lb, http.ClientRequest.new(m, lb.url("/second")).with_bytes_body(Vec.filled(size, 7u8)), batch)
+                            let arrived = [t.line() for t in lb.requests() if t.line().contains("/second")].len()
+                            let got = match answer {
+                                .Ok(r) => std.text.from_utf8_lossy(r.body.view_of())
+                                .Err(.Request { kind: .Transport { detail }, .. }) if detail.contains("the server may have received the request") => "unsure"
+                                .Err(e) => "$e"
+                            }
+                            let want = if m.is_idempotent() { ("b", seen + 1, 2u64) } else { ("unsure", seen, 1u64) }
+                            std.test.assert_eq("$m of $size bytes, taken: $how, in a batch: $batch", (got, arrived, lb.connections()), want)
+                        }?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a request with Connection: close has a connection to itself and leaves the others open" {
+    provide { Machine } {
+        let spellings: Vec<Vec<str>> = [["close"], ["Close"], ["keep-alive , CLOSE"], ["x", "close"]]
+        for values in spellings {
+            for batch in [false, true] {
+                with_loopback([[.Take, reply("a"), .Take, reply("c"), .Drain], [.Take, reply("b"), .Drain]]) { lb =>
+                    let plain = http.ClientRequest.get(lb.url("/"))
+                    let alone = plain.clone()
+                    for v in values { alone = alone.with_added_header("Connection", v)? }
+                    let reqs = [plain.clone(), alone, plain]
+                    provide { ClientWith(local()) } {
+                        let got = if batch { told(http.Client.execute_all(reqs, 1)) } else { told([try http.Client.execute(r) for r in reqs]) }
+                        std.test.assert_eq("$values, $batch", (got, [t.conn for t in lb.requests()]), (["a", "b", "c"], [0, 1, 0]))
+                        assert lb.closes(1) && lb.connections() == 2
+                    }
+                }?
+            }
+        }
+    }
+}
+
+test "a POST of which something was written is neither sent again nor called safe to send again" {
+    provide { Machine } {
+        for m in [http.Method.Post, .Get] {
+            let req = http.ClientRequest.new(m, "http://a.test/")
+            let f = flight_new(req, request_check(req, local())?, local(), .None, .None)?
+            defer flight_close(move f)
+            for written in [0u8, 1] {
+                let harmless = written == 0 || m is .Get
+                // CURLE_SEND_ERROR
+                std.test.assert_eq("$m, $written", flight_failure(f, Progress { code: 55, sent: 1, reused: 1, written, done: 1 }, local()) is .Stale { .. }, harmless)
+                // libcurl has started over and does not find the server any more, cannot connect to it or not in time.
+                for code in [6i32, 7, 28] {
+                    let e = failure_error(flight_failure(f, Progress { code, sent: 1, written, done: 1 }, local()), m, req.url)
+                    std.test.assert_eq("$m, $written, $code", e.is_retryable(), harmless)
+                }
+            }
+        }
+    }
+}
+
+test "a connection is not used again when the server has answered in the middle of a request" {
+    provide { Machine } {
+        let big: Vec<u8> = Vec.filled(5_000_000, 7u8)
+        for batch in [false, true] {
+            with_loopback([[.TakeHead, send("HTTP/1.1 413 Too Large\r\nContent-Length: 2\r\n\r\nno"), .Drain], [.Take, reply("b"), .Drain]]) { lb =>
+                let reqs = [http.ClientRequest.post(lb.url("/")).with_bytes_body(big.clone()), http.ClientRequest.get(lb.url("/"))]
+                let got: Vec<str> = []
+                provide { ClientWith(local()) } { got = if batch { told(http.Client.execute_all(reqs, 1)) } else { told([try http.Client.execute(r) for r in reqs]) } }
+                std.test.assert_eq("$batch", (got, lb.connections()), (["no", "b"], 2))
+            }?
+        }
+    }
+}
+
+test "what a server says beyond its answer is not taken for the next one" {
+    provide { Machine, ClientWith(local()) } {
+        for answer in ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n", "HTTP/1.1 204 No Content\r\n\r\n"] {
+            let more = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwrong"
+            with_loopback([[.Take, send("$answer$more"), .Take, reply("right"), .Drain], [.Take, reply("right"), .Drain]]) { lb =>
+                let _ = http.Client.get(lb.url("/"))?
+                assert http.Client.get(lb.url("/"))?.body == b"right"
+            }?
+        }
+    }
+}
+
+test "nothing is sent again if its connection was new or the answer has begun" {
+    provide { Machine, ClientWith(local()) } {
+        let scripts: Vec<Vec<Act>> = [
+            // A new connection that breaks while the body is on its way.
+            [.TakeHead],
+            // An old one that breaks after the answer has begun.
+            [.Take, reply("a"), .TakeHead, send("HTTP/1.1 200 OK\r\nX: 1\r\n"), .Rest(1000)],
+        ]
+        for script in scripts {
+            let first = script.len() == 1
+            for method in [http.Method.Post, .Put] {
+                with_loopback([script.clone()]) { lb =>
+                    if !first { let _ = http.Client.get(lb.url("/"))? }
+                    // Another connection would be refused, which is another kind of error.
+                    let sent = try http.Client.execute(http.ClientRequest.new(method, lb.url("/")).with_bytes_body(Vec.filled(5_000_000, 7u8)))
+                    assert sent is .Err(e) && kind_of(e) == "transport"
+                    assert lb.connections() == 1
+                }?
+            }
+        }
+    }
+}
+
+/// Reads two bytes of the answer to a GET, lets the server go on, and closes the answer once that has played `steps`.
+priv fn stop_early(store: std.sync.Mutex<Store>, lb: Loopback, steps: u64) needs { Native, std.sys.Poll, std.tasks.Tasks } fails { http.ClientError } {
+    let (_, _, handle) = http.OpenedResponse.into_parts(client_open(store, local(), http.ClientRequest.get(lb.url("/")))?)
+    defer store_drop(store, move handle) ?? ()
+    assert store_read(store, handle, 2)?.data == b"hi"
+    lb.release()
+    assert lb.plays(steps)
+}
+
+test "only a connection that can carry another request is kept" {
+    provide { Machine } {
+        let cases: Vec<(str, Vec<Act>, u64)> = [
+            ("more to come", [send("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nhi")], 0),
+            ("the server closes", [send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi")], 0),
+            // The body is complete, but its end was not there yet when the last bytes were read.
+            ("late end", [send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n"), .Hold, send("0\r\n\r\n")], 1),
+        ]
+        for (name, sends, want) in cases {
+            let store = store_new(local())
+            defer store_close(move store)
+            let script: Vec<Act> = [.Take]
+            for act in sends { script.push(act.clone()) }
+            let steps = script.len()
+            script.push(.Drain)
+            with_loopback([script]) { lb => stop_early(store, lb, steps)? }?
+            std.test.assert_eq(name, store.with { mut s => s.pool.idle.len() }, want)
+        }
+    }
+}
+
+/// Opens three responses side by side and closes them again.
+priv fn three_at_once(url: str) needs { http.Client } fails { http.ClientError } {
+    let open = Vec.new_linear<http.OpenedResponse>()
+    defer open.drain_with { move r => http.OpenedResponse.close_quiet(move r) }
+    for _ in 0..3 { open.push_linear(http.Client.open(http.ClientRequest.get(url))?) }
+}
+
+test "no more connections are kept than configured" {
+    provide { Machine } {
+        for (max, want) in [(0u32, 6u64), (2, 4), (3, 3), (16, 3)] {
+            provide { ClientWith(Config { allow_http: true, allow_private_ips: true, max_idle: max }) } {
+                with_loopback([answers(2) for _ in 0..6]) { lb =>
+                    three_at_once(lb.url("/"))?
+                    three_at_once(lb.url("/"))?
+                    assert lb.connections() == want
+                }?
+            }
+        }
+    }
+}
+
+test "a child process does not keep a connection open" {
+    provide { Machine, std.sys.SystemProcess } {
+        with_loopback([answers(1)]) { lb =>
+            provide { ClientWith(local()) } {
+                let _ = http.Client.get(lb.url("/"))?
+                let cmd = std.sys.command("/bin/sh")
+                // Outlives the wait below.
+                cmd.args = ["-c", "sleep 12 > /dev/null 2>&1 &"]
+                let _ = std.sys.Process.run(cmd)?
+            }
+            assert lb.closes(1)
+        }?
+    }
+}
+
+test "workers can share a client" {
+    provide { Machine, ClientWith(local()) } {
+        let scripts: Vec<Vec<Act>> = [[if i % 2 == 0 { Act.Take } else { Act.Echo } for i in 0u64..128] for _ in 0u64..64]
+        with_loopback(scripts) { lb =>
+            let url = lb.url("/")
+            let right = std.tasks.par_map([i for i in 0u64..64]) { i =>
+                if (try http.Client.get("$url$i")) is .Ok(r) { r.body == std.bytes.of_str("/$i") } else { false }
+            }
+            assert right == Vec.filled(64, true)
+            assert lb.requests().len() == 64
+        }?
+    }
+}
+
+test "the age of a connection counts the time that the computer slept" {
+    provide { Machine, std.sys.SystemProcess } {
+        let ask = std.sys.command("/bin/sh")
+        ask.args = ["-c", "if [ -r /proc/uptime ]; then cut -d. -f1 /proc/uptime; else echo $(($(date +%s) - $(sysctl -n kern.boottime | tr -dc '0-9 ' | cut -d' ' -f4))); fi"]
+        let told = std.num.parse_u64(std.sys.Process.run(ask)?.stdout.trim())?
+        let ours = Native.uptime_ns() / 1_000_000_000
+        // The two run at rates that differ by a few parts in a million. Besides, a Mac's clock already shows some seconds when macOS notes the time that it was started, 12 on one of them.
+        let apart = std.num.max(told, ours) - std.num.min(told, ours)
+        std.test.assert_eq("$ours s for $told s", apart <= 60 + told / 10_000, true)
+    }
+}
+
+/// Which engine the pool gives out for `origin`, by its address in C, after putting it back.
+priv fn next_for(mut p: Pool, origin: str, now_ns: u64) -> Option<u64> needs { Native, std.sys.Poll } {
+    let expired = Vec.new_linear<Idle>()
+    let found = pool_take(mut p, origin, now_ns, mut expired)
+    expired.drain_with { move i => idle_close(move i) }
+    match move found {
+        .Some(engine) => {
+            let raw = engine.raw.raw
+            engine_close(move engine)
+            .Some(raw)
+        }
+        .None => .None
+    }
+}
+
+test "the pool forgets the longest idle first, and everything after 90 seconds" {
+    provide { Machine } {
+        let p = pool_new(3)
+        defer pool_close(move p)
+        let expired = Vec.new_linear<Idle>()
+        defer expired.drain_with { move i => idle_close(move i) }
+        let raws: Vec<u64> = []
+        for (origin, since) in [("a", 1u64), ("b", 2), ("a", 3), ("a", 4)] {
+            let engine = engine_open()?
+            raws.push(engine.raw.raw)
+            pool_put(mut p, move engine, origin, since * 1_000_000_000, mut expired)
+        }
+        // The fourth did not fit, so the first had to go.
+        assert expired.len() == 1 && expired[0].engine.raw.raw == raws[0] && p.idle.len() == 3
+        assert next_for(mut p, "c", 5_000_000_000) is .None
+        // Of two that fit, the one used last is the likelier to be still alive.
+        assert next_for(mut p, "a", 5_000_000_000) == .Some(raws[3])
+        assert next_for(mut p, "b", 92_500_000_000) is .None
+        assert p.idle.len() == 1 && next_for(mut p, "a", 92_500_000_000) == .Some(raws[2])
+    }
+}
+
+test "an engine that cannot watch its sockets any more is not kept" {
+    provide { Machine, std.test.TrapChild } {
+        // Too much to wait for a slow reader, so libcurl leaves the socket alone and has to have it watched again for the rest.
+        let len = HIGH_WATER + 40_000
+        for breaks in [false, true] {
+            with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nContent-Length: $len\r\n\r\n"), .Pour(len), .Drain]]) { lb =>
+                let req = http.ClientRequest.get(lb.url("/"))
+                let (x, head) = exchange_open(engine_open()?, req, request_check(req, local())?, local(), .None)?
+                let Head { .. } = move head
+                assert lb.plays(3)
+                while transfer_look(x.flight.transfer).waiting < HIGH_WATER {
+                    engine_turn(mut x.engine) ?? ()
+                    engine_sleep(mut x.engine, limit_in(5, .Total)) ?? ()
+                }
+                // Standard input takes the place of the queue, which can watch nothing.
+                if breaks { std.test.assert_eq("the queue is replaced", (std.test.TrapChild.dup2(0, Native.engine_queue(x.engine.raw)) ?? -1) >= 0, true) }
+                let _ = transfer_read(mut x.flight.transfer, len)
+                // Older releases need more than one turn for the rest.
+                for _ in 0..20 {
+                    if transfer_look(x.flight.transfer).done != 0 { break }
+                    engine_turn(mut x.engine) ?? ()
+                    engine_sleep(mut x.engine, limit_in(5, .Total)) ?? ()
+                }
+                let kept = exchange_finish(move x)
+                std.test.assert_eq("$breaks", kept is .Some(_), !breaks)
+                if move kept is .Some(e) { engine_close(move e) }
+            }?
+        }
+    }
+}

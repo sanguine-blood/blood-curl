@@ -1,0 +1,4 @@
+# Its users are in other repositories.
+public_packages = ["curl"]
+# The second program in the README.
+entry = ["fetch.proxied.main"]
