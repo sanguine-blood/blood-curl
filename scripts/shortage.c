@@ -187,24 +187,25 @@ static bool post_all(bc_engine *e, const char *url, int n, uint32_t most) {
     return whole == n;
 }
 
-/* How many descriptors are open. A child process must not get those from `ours_from` up, but for the local sockets or the pipe that curl_multi_init opens for itself. `queue` looks like a pipe on macOS, and is no exception. */
-static int descriptors(int ours_from, int queue) {
+/* How many descriptors are open. A child process must not get any that were not already open at the start, but for the local sockets or the pipe that curl_multi_init opens for itself. `queue` looks like a pipe on macOS, and is no exception. */
+static int descriptors(const bool inherited[256], int queue) {
     int n = 0;
     for (int fd = 0; fd < 256; fd++) {
         int flags = fcntl(fd, F_GETFD);
         if (flags < 0) continue;
         n++;
+        if (inherited[fd]) continue;
         struct stat kind;
         struct sockaddr_storage name = {0};
         socklen_t size = sizeof name;
         bool local = fd != queue && fstat(fd, &kind) == 0 && (S_ISFIFO(kind.st_mode) || (S_ISSOCK(kind.st_mode) && getsockname(fd, (struct sockaddr *)&name, &size) == 0 && name.ss_family != AF_INET));
-        if (fd >= ours_from && !local && !(flags & FD_CLOEXEC)) broken("a descriptor that a child process gets", fd, -1);
+        if (!local && !(flags & FD_CLOEXEC)) broken("a descriptor that a child process gets", fd, -1);
     }
     return n;
 }
 
 /* The second request finds the connection of the first, which the next two have to share. The last two have one each. */
-static bool requests(const char *url, int ours_from) {
+static bool requests(const char *url, const bool inherited[256]) {
     bc_engine *e = blood_curl_engine_new();
     if (!e) return false;
     if (blood_curl_engine_queue(e) < 0) broken("the descriptor to wait on", blood_curl_engine_queue(e), 3);
@@ -212,7 +213,7 @@ static bool requests(const char *url, int ours_from) {
     all = post_all(e, url, 1, 1) && all;
     all = post_all(e, url, 2, 1) && all;
     all = post_all(e, url, 2, 2) && all;
-    descriptors(ours_from, blood_curl_engine_queue(e));
+    descriptors(inherited, blood_curl_engine_queue(e));
     blood_curl_engine_free(e);
     return all;
 }
@@ -231,30 +232,30 @@ int main(int argc, char **argv) {
     getrlimit(RLIMIT_NOFILE, &usual);
     few = usual;
     if (!short_of) few.rlim_cur = (rlim_t)n;
-    bool worked = false;
+    bool worked = false, inherited[256] = {0};
     long needed = 0;
-    int ours_from = dup(0), before = 0;
-    close(ours_from);
+    int before = 0;
+    for (int fd = 0; fd < 256; fd++) inherited[fd] = fcntl(fd, F_GETFD) >= 0;
     /* The second time, curl is running already. */
     for (int round = 0; round < 2; round++) {
         memory.asked = watches.asked = 0;
         setrlimit(RLIMIT_NOFILE, &few);
         if (short_of && argc > 4) short_of->fail_from = n;
         else if (short_of) short_of->fail_at = n;
-        worked = requests(url, ours_from);
+        worked = requests(url, inherited);
         if (round == 0) needed = short_of ? short_of->asked : 0;
 
         memory.fail_at = memory.fail_from = watches.fail_at = watches.fail_from = 0;
         setrlimit(RLIMIT_NOFILE, &usual);
         /* What a library opens for good, it has opened in the first round. A thread that curl started for a lookup can take a moment to close its own. */
-        for (int wait = 0; round > 0 && descriptors(ours_from, -1) > before; wait++) {
-            if (wait == 200) broken("descriptors after a shortage", descriptors(ours_from, -1), before);
+        for (int wait = 0; round > 0 && descriptors(inherited, -1) > before; wait++) {
+            if (wait == 200) broken("descriptors after a shortage", descriptors(inherited, -1), before);
             usleep(10000);
         }
         memory.asked = 0;
-        if (!requests(url, ours_from)) broken("requests that work when there is enough again", 0, 1);
+        if (!requests(url, inherited)) broken("requests that work when there is enough again", 0, 1);
         if (memory.asked < 50) broken("allocations that curl made through the shim, which would wipe them", memory.asked, 50);
-        before = descriptors(ours_from, -1);
+        before = descriptors(inherited, -1);
     }
     printf("%s %ld\n", worked ? "worked" : "failed", needed);
     return 0;
