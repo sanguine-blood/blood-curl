@@ -158,10 +158,12 @@ static bc_engine *turning; /* the engine whose turn it is */
 static uint64_t last_call;
 static bool own_calls = true; /* whether each socket has been served in a call of its own */
 static bc_engine *leaves; /* the engine that stops watching the first of these sockets as soon as that is served */
+static int timeout_calls;
 static CURLMcode serve(CURLM *multi, curl_socket_t fd, int events, int *running) {
     (void)multi;
     (void)events;
     (void)running;
+    if (fd == CURL_SOCKET_TIMEOUT) timeout_calls++;
     for (size_t i = 0; i < sizeof served / sizeof *served; i++)
         if (served[i].fd == fd) served[i].times++;
     if (turning) {
@@ -218,6 +220,10 @@ static void check_turns(void) {
     verdict = CURLM_INTERNAL_ERROR;
     expect("a failure ends a turn", blood_curl_engine_turn(e) == CURLM_INTERNAL_ERROR && !blood_curl_engine_sound(e));
     verdict = CURLM_OK;
+    timeout_calls = 0;
+    on_timer(NULL, 0, e);
+    blood_curl_engine_turn(e);
+    expect("a turn serves curl's timer when due", timeout_calls == 1 && blood_curl_engine_due(e) == UINT64_MAX);
     blood_curl_engine_free(e);
 
     e = blood_curl_engine_new();
@@ -233,12 +239,17 @@ static void check_refusal(void) {
     static char refused[] = "REFUSED_STREAM, retrying a fresh connect\n";
     bc_engine *e = blood_curl_engine_new();
     bc_transfer *t = started(e);
+    int closed = socket(AF_INET, SOCK_STREAM, 0);
+    bc_socket_opened(e, closed, t);
+    bc_socket_cut(e, t);
+    bc_socket_close(e, closed);
     for (int i = 0; i < 2; i++) bc_socket_opened(e, served[i].fd = socket(AF_INET, SOCK_STREAM, 0), t);
     blood_curl_engine_turn(e);
     for (int i = 0; i < 2; i++) served[i].times = 0;
+    timeout_calls = 0;
     on_log(t->easy, CURLINFO_TEXT, refused, sizeof refused - 1, t);
     for (int i = 0; i < 2; i++) blood_curl_engine_turn(e);
-    expect("once after a request was sent back, every connection gets a look", served[0].times == 1 && served[1].times == 1);
+    expect("once after a request was sent back, every connection gets a look", served[0].times == 1 && served[1].times == 1 && timeout_calls == 0);
     for (int i = 0; i < 2; i++) bc_socket_close(e, served[i].fd);
     blood_curl_transfer_free(t);
     blood_curl_engine_free(e);
