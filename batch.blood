@@ -201,9 +201,10 @@ priv fn batch_collect(mut b: Batch, config: Config, reqs: [http.ClientRequest], 
 /// Takes in what has become of `f`, which was still being connected and may `go_on`. Whether that lets others start.
 priv fn server_learns(mut s: Server, f: Flight, goes_on: bool) -> bool needs { Native } {
     let waited = s.until_ns != 0
+    let done = !f.connecting || waited && std.sync.wait_clock_ns() >= s.until_ns
     if !f.connecting { s.shares = transfer_look(f.transfer).shares != 0 }
-    if !f.connecting || waited && std.sync.wait_clock_ns() >= s.until_ns { s.leads = 0 }
-    if s.leads == 0 || !goes_on { s.until_ns = 0 }
+    if done { s.leads = 0 }
+    if done || !goes_on { s.until_ns = 0 }
     waited && s.until_ns == 0
 }
 
