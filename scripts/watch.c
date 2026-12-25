@@ -381,13 +381,22 @@ static void check_messages(void) {
     connected(late, fd);
     bc_transfer_finish(late, CURLE_OK);
     expect("a later connection with the same ends is another one", late->fault == BC_FAULT_NONE && late->code == CURLE_OK);
-    bc_socket_close(e, fd);
-    bc_socket_close(e, elsewhere);
-    blood_curl_transfer_free(t);
-    blood_curl_transfer_free(guest);
-    blood_curl_transfer_free(stranger);
-    blood_curl_transfer_free(late);
-    blood_curl_engine_free(e);
+    /* A retry onto a fresh connection detaches from the previous shared connection. */
+    static char refused[] = "REFUSED_STREAM, retrying a fresh connect\n";
+    int shared = flooded(), retry_fd = flooded();
+    bc_transfer *keep = started(e), *mover = started(e);
+    bc_socket_opened(e, shared, keep);
+    connected(keep, shared);
+    connected(mover, shared);
+    on_log(mover->easy, CURLINFO_TEXT, refused, sizeof refused - 1, mover);
+    bc_socket_opened(e, retry_fd, mover);
+    bc_call_enter(&c, e);
+    messages(mover, warning, sizeof warning, 1000);
+    bc_call_leave(&c);
+    expect("a flood on a retried connection leaves the previous shared one open", !open_still(retry_fd) && open_still(shared));
+    bc_socket_close(e, shared); bc_socket_close(e, retry_fd); bc_socket_close(e, fd); bc_socket_close(e, elsewhere);
+    blood_curl_transfer_free(keep); blood_curl_transfer_free(mover); blood_curl_transfer_free(t); blood_curl_transfer_free(guest);
+    blood_curl_transfer_free(stranger); blood_curl_transfer_free(late); blood_curl_engine_free(e);
 }
 
 static void check_setup(void) {
@@ -550,7 +559,6 @@ static void check_thread(void) {
     int64_t used = cpu_ns(thread) - before;
     bc_call_leave(&c);
     expect("it takes little time to watch a long call", before > 0 && used < 100 * MS);
-
     bool lasted;
     pthread_t answered;
     pthread_create(&answered, NULL, answered_engine, &lasted);
@@ -571,24 +579,15 @@ static void check_thread(void) {
     pthread_join(answered, NULL);
     expect("a child process has a thread of its own", status == 0 && !double_cond_init);
     expect("which leaves the connections of its parent alone", lasted);
-
     bool cut[8], all = true;
     pthread_t threads[8];
     for (int i = 0; i < 8; i++) pthread_create(&threads[i], NULL, flooded_engine, &cut[i]);
     for (int i = 0; i < 8; i++) all = !pthread_join(threads[i], NULL) && cut[i] && all;
     expect("many engines are looked after at a time", all);
-
     blood_curl_engine_free(e);
 }
-
 int main(void) {
-    signal(SIGPIPE, SIG_IGN);
-    alarm(200);
-    check_turns();
-    check_refusal();
-    check_messages();
-    check_setup();
-    check_silence();
-    check_thread();
+    signal(SIGPIPE, SIG_IGN); alarm(200);
+    check_turns(); check_refusal(); check_messages(); check_setup(); check_silence(); check_thread();
     return failures > 0;
 }

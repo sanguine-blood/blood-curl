@@ -321,12 +321,13 @@ test "a proxy URL needs a scheme that libcurl knows and an address, and nothing 
         ("http://a:b@c@proxy.test:1", "http", "a:b@c", "proxy.test:1"),
         ("http://a%20b:%c3%a9%2@proxy.test", "http", "a%20b:%c3%a9%2", "proxy.test"),
         ("999999999999999999999999.example:8080", "http", "", "999999999999999999999999.example:8080"),
+        ("http://proxy.test:08080", "http", "", "proxy.test:08080"),
     ]
     for (text, scheme, login, address) in good {
         let r = route_parse(text)?
         std.test.assert_eq(text, "${r.scheme} ${r.login} ${r.address}", "$scheme $login $address")
     }
-    for bad in ["", "http://", "://a", "ftp://proxy.test", "http://proxy.test:0", "http://proxy.test:", "http://proxy.test:99999", "http://a b", "http://proxy.test/path", "http://proxy.test?", "http://proxy.test#", "http://alice:12/3@proxy.test", "http://127.1:80", "unix:3128", "unix:/x", "http://::1", "999999999999999999999999.1.1.1:8080", "http://[::ffff:999999999999999999999999.1.1.1]:8080"] {
+    for bad in ["", "http://", "://a", "ftp://proxy.test", "http://proxy.test:0", "http://proxy.test:00000", "http://proxy.test:", "http://proxy.test:99999", "http://a b", "http://proxy.test/path", "http://proxy.test?", "http://proxy.test#", "http://alice:12/3@proxy.test", "http://127.1:80", "http://0x7f000001:80", "http://127.0.0.0x1:80", "http://0x7f.0x1:80", "http://0x:80", "http://0x7f000001.:80", "unix:3128", "unix:/x", "http://::1", "999999999999999999999999.1.1.1:8080", "http://[::ffff:999999999999999999999999.1.1.1]:8080"] {
         std.test.assert_eq(bad, (try route_parse(bad)) is .Err, true)
     }
 }

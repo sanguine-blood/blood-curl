@@ -129,6 +129,8 @@ static int on_log(CURL *easy, curl_infotype type, char *text, size_t n, void *us
     /* The server has promised that it did not look at the request, and curl is about to send it again. */
     if (type == CURLINFO_TEXT && n >= sizeof refused - 1 && !memcmp(text, refused, sizeof refused - 1)) {
         t->written = false;
+        t->sent = false;
+        t->ends[0] = '\0';
         t->home->refused = true;
     }
     if (type == CURLINFO_SSL_DATA_IN) on_tls_message(t, (const uint8_t *)text, n);
