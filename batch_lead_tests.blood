@@ -80,3 +80,45 @@ test "a stale retry updates whether its server shares connections" {
         }?
     }
 }
+
+test "a single POST whose deadline has passed before start is not sent" {
+    provide { Machine } {
+        with_loopback([[.Take, .Echo]]) { lb =>
+            let req = http.ClientRequest.post(lb.url("/once")).with_text_body("payload")
+            let target = request_check(req, local())?
+            let ok = match try exchange_open(engine_open()?, req, target, local(), .Some(Limit { at_ns: 1, phase: .Total })) {
+                .Ok(opened) => {
+                    let (x, head) = move opened
+                    let Head { headers, .. } = move head
+                    headers_wipe(mut headers)
+                    exchange_close(move x)
+                    false
+                }
+                .Err(.Request(.Timeout { phase: .Total })) => true
+                .Err(_) => false
+            }
+            assert ok && lb.connections() == 0
+        }?
+    }
+}
+
+test "a batch request whose deadline expires before its first turn is not sent" {
+    provide { Machine } {
+        with_loopback([[.Take, .Echo], [.Take, .Echo]]) { lb =>
+            let b = batch_open(2)?
+            defer batch_close(move b)
+            let reqs = [
+                http.ClientRequest.post(lb.url("/expired")).with_text_body("payload").with_timeout(.{ total_ms: 5000, ..OFF }),
+                http.ClientRequest.get(lb.url("/ok")).with_timeout(OFF),
+            ]
+            let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None, .None]
+            batch_start(mut b, 0, reqs[0], request_check(reqs[0], local())?, local(), false, .None)?
+            // Simulate preparation of later requests outlasting request 0's deadline before the first turn.
+            b.live[0].flight.limit = .Some(Limit { at_ns: 1, phase: .Total })
+            b.live[0].flight.total = .Some(Limit { at_ns: 1, phase: .Total })
+            batch_expire_fresh(mut b, 0, reqs, mut out)
+            assert b.live.len() == 0 && lb.connections() == 0
+            assert out[0] is .Some(.Err(.Request { kind: .Timeout { phase: .Total }, .. }))
+        }?
+    }
+}

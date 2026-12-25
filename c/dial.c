@@ -1,5 +1,6 @@
 #include "shim.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -79,7 +80,14 @@ curl_socket_t bc_dial(void *user, curlsocktype purpose, struct curl_sockaddr *to
     int fd = socket(to->family, to->socktype | SOCK_CLOEXEC, to->protocol);
 #else
     int fd = socket(to->family, to->socktype, to->protocol);
-    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (fd >= 0) {
+        int rc;
+        do { rc = fcntl(fd, F_SETFD, FD_CLOEXEC); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            close(fd);
+            return CURL_SOCKET_BAD;
+        }
+    }
 #endif
     if (fd < 0 || bc_socket_opened(t->home, fd, t)) return fd;
     t->fault = BC_FAULT_MEMORY;

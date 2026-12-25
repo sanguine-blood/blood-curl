@@ -92,7 +92,7 @@ static int on_connected(void *user, char *remote_ip, char *local_ip, int remote_
     t->fault = BC_FAULT_NONE;
     t->refused[0] = '\0';
     snprintf(t->ends, sizeof t->ends, "%s %d %s %d", local_ip, local_port, remote_ip, remote_port);
-    bc_socket_up(t->home, t, local_port);
+    bc_socket_up(t->home, t, local_ip, local_port, remote_ip, remote_port);
     bc_tls_meet(t);
     /* A server that has hung up on a new connection may have answered already. */
     if (!t->dialled && bc_engine_hung_up(t->home, t->ends)) {

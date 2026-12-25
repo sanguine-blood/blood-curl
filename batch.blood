@@ -66,11 +66,12 @@ priv fn client_batch(config: Config, reqs: [http.ClientRequest], max_in_flight: 
 priv fn batch_open(max_in_flight: u64) -> Batch needs { Native, std.sys.Poll } fails { Failure } {
     // In a cancelled scope no request is even looked at, as with a single one.
     limit_check(.None)?
+    let started_ns = std.sync.wait_clock_ns()
     let most = if max_in_flight == 0 { http.CLIENT_DEFAULT_BATCH_MAX_IN_FLIGHT } else { max_in_flight }
     let engine = engine_open()?
     errdefer engine_close(move engine)
     engine_host_limit(mut engine, http.CLIENT_DEFAULT_BATCH_CONNS_PER_HOST)?
-    Batch { engine, live: Vec.new_linear(), most, held: 0, started_ns: std.sync.wait_clock_ns(), servers: [] }
+    Batch { engine, live: Vec.new_linear(), most, held: 0, started_ns, servers: [] }
 }
 
 priv fn batch_close(move b: Batch) needs { Native, std.sys.Poll } {
@@ -100,6 +101,7 @@ priv fn batch_drive(mut b: Batch, config: Config, reqs: [http.ClientRequest], mu
     b.servers = batch_servers(queue, reqs, b.started_ns)
     let next: u64 = 0
     loop {
+        let fresh_from = b.live.len()
         for i in next..queue.len() {
             if b.live.len() >= b.most { break }
             if queue[i].started || queue[i].server is .Some(s) && b.servers[s].until_ns != 0 { continue }
@@ -108,6 +110,7 @@ priv fn batch_drive(mut b: Batch, config: Config, reqs: [http.ClientRequest], mu
             if (try batch_start(mut b, q.at, reqs[q.at], q.target, config, false, q.server)) is .Err(f) { out[q.at] = failed(reqs[q.at], move f) }
         }
         while next < queue.len() && queue[next].started { next += 1 }
+        if batch_expire_fresh(mut b, fresh_from, reqs, mut out) && next < queue.len() { continue }
         if b.live.len() == 0 { break }
         engine_turn(mut b.engine)?
         if !batch_collect(mut b, config, reqs, mut out) { engine_sleep(mut b.engine, batch_limit(b))? }
@@ -160,6 +163,7 @@ priv fn batch_start(mut b: Batch, at: u64, req: http.ClientRequest, target: http
     if fresh { transfer_number(mut flight.transfer, c"FRESH_CONNECT", 1)? }
     // Requests that find the connection full share the next one. With a server that turns out to speak HTTP/1.1, libcurl 8.18 would have them all wait for the whole answer to the first.
     if !fresh && server is .Some(s) && b.servers[s].shares { transfer_number(mut flight.transfer, c"PIPEWAIT", 1)? }
+    limit_check(flight.limit)?
     transfer_start(mut flight.transfer, mut b.engine)?
     b.live.push_linear(Member { at, server, flight, headed: false, headers: http.ClientHeaders.new(), body: [] })
     if !fresh && server is .Some(s) && b.servers[s].leads > 0 {
@@ -167,6 +171,25 @@ priv fn batch_start(mut b: Batch, at: u64, req: http.ClientRequest, target: http
         let now = std.sync.wait_clock_ns()
         b.servers[s].until_ns = now + server_head_start_ns(b.servers[s], now)
     }
+}
+
+/// Removes requests added since `from` whose deadline or scope ran out before their first turn, so they are never sent.
+priv fn batch_expire_fresh(mut b: Batch, from: u64, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) -> bool needs { Native } {
+    let dropped = false
+    let now = std.sync.wait_clock_ns()
+    let i = from
+    while i < b.live.len() {
+        if (try limit_check(b.live[i].flight.limit, now)) is .Err(f) {
+            if b.live[i].server is .Some(s) { let _ = server_learns(mut b.servers[s], b.live[i].flight, false) }
+            let .Some(m) = b.live.try_remove(i) else { break }
+            out[m.at] = failed(reqs[m.at], move f)
+            member_close(move m)
+            dropped = true
+            continue
+        }
+        i += 1
+    }
+    dropped
 }
 
 /// Takes in whatever has arrived. Whether that lets another request start.

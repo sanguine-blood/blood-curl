@@ -1,4 +1,39 @@
 /* Tests the parts of the shim that keep busy servers from holding up the others: the turns of c/engine.c and the thread in c/watch.c. They get connections of their own here, on which curl reads and writes nothing. Meant for the thread sanitizer. */
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+
+/* Catches calling pthread_cond_init on an already-initialized condition variable (POSIX UB), e.g. after fork. */
+static pthread_mutex_t cond_track_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t *live_conds[64];
+static size_t live_cond_count;
+static atomic_bool double_cond_init;
+
+static int checked_cond_init(pthread_cond_t *c, const pthread_condattr_t *attr) {
+    pthread_mutex_lock(&cond_track_lock);
+    for (size_t i = 0; i < live_cond_count; i++)
+        if (live_conds[i] == c) double_cond_init = true;
+    int rc = pthread_cond_init(c, attr);
+    if (rc == 0 && live_cond_count < 64) live_conds[live_cond_count++] = c;
+    pthread_mutex_unlock(&cond_track_lock);
+    return rc;
+}
+
+static int checked_cond_destroy(pthread_cond_t *c) {
+    pthread_mutex_lock(&cond_track_lock);
+    for (size_t i = 0; i < live_cond_count; i++) {
+        if (live_conds[i] == c) {
+            live_conds[i] = live_conds[--live_cond_count];
+            break;
+        }
+    }
+    int rc = pthread_cond_destroy(c);
+    pthread_mutex_unlock(&cond_track_lock);
+    return rc;
+}
+
+#define pthread_cond_init checked_cond_init
+#define pthread_cond_destroy checked_cond_destroy
 #include "../c/dial.c"
 
 /* Stands in for curl, which the engine tells of each socket that is ready. */
@@ -62,7 +97,46 @@ static bc_transfer *started(bc_engine *e) {
 }
 
 /* As when curl reports that `t` can send its request on `fd`. */
-static void connected(bc_transfer *t, int fd) { on_connected(t, (char *)"there", (char *)"here", 80, port_of(fd)); }
+static void connected(bc_transfer *t, int fd) {
+    struct sockaddr_in here = {0}, there = {0};
+    socklen_t hl = sizeof here, tl = sizeof there;
+    char lip[INET_ADDRSTRLEN] = "127.0.0.1", rip[INET_ADDRSTRLEN] = "127.0.0.1";
+    getsockname(fd, (struct sockaddr *)&here, &hl);
+    getpeername(fd, (struct sockaddr *)&there, &tl);
+    inet_ntop(AF_INET, &here.sin_addr, lip, sizeof lip);
+    inet_ntop(AF_INET, &there.sin_addr, rip, sizeof rip);
+    on_connected(t, rip, lip, ntohs(there.sin_port), ntohs(here.sin_port));
+}
+
+/* Two connections that share the same local port on 127.0.0.1 to two different peers. */
+static void flooded_pair(int out[2]) {
+    int l[2], c[2];
+    struct sockaddr_in srv[2];
+    for (int i = 0; i < 2; i++) {
+        srv[i] = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t sz = sizeof srv[i];
+        l[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (l[i] < 0 || bind(l[i], (struct sockaddr *)&srv[i], sz) || listen(l[i], 1) || getsockname(l[i], (struct sockaddr *)&srv[i], &sz)) exit(2);
+    }
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t lsz = sizeof local;
+    int one = 1;
+    for (int i = 0; i < 2; i++) {
+        c[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (c[i] < 0) exit(2);
+        setsockopt(c[i], SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_REUSEPORT
+        setsockopt(c[i], SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+#endif
+        if (bind(c[i], (struct sockaddr *)&local, lsz)) exit(2);
+        if (i == 0 && getsockname(c[0], (struct sockaddr *)&local, &lsz)) exit(2);
+        if (connect(c[i], (struct sockaddr *)&srv[i], sizeof srv[i])) exit(2);
+        pthread_t server;
+        if (!bc_thread_start(&server, flood, (void *)(intptr_t)accept(l[i], NULL, NULL))) exit(2);
+        close(l[i]);
+        out[i] = c[i];
+    }
+}
 
 static bool open_still(int fd) { return recv(fd, &(char){0}, 1, MSG_PEEK) > 0; }
 
@@ -366,19 +440,46 @@ static void check_setup(void) {
     connected(t, fd);
     expect("a connection outlives the transfer that opened it", lasts(e, fd, MB));
     bc_socket_close(e, fd);
+
+    /* Two orphaned connections sharing one local port to different peers are distinguished by all four endpoints. */
+    int pair[2];
+    flooded_pair(pair);
+    bc_transfer *g1 = started(e), *g2 = started(e);
+    bc_socket_opened(e, pair[0], g1);
+    bc_socket_opened(e, pair[1], g2);
+    blood_curl_transfer_free(g1);
+    blood_curl_transfer_free(g2);
+    connected(t, pair[1]);
+    bool first_up = false, second_up = false;
+    for (size_t i = 0; i < e->socket_count; i++) {
+        if (e->sockets[i].fd == pair[0]) first_up = e->sockets[i].up;
+        if (e->sockets[i].fd == pair[1]) second_up = e->sockets[i].up;
+    }
+    expect("an adopted orphan matches both local and remote endpoints", !first_up && second_up);
+    bc_socket_close(e, pair[0]);
+    bc_socket_close(e, pair[1]);
     blood_curl_transfer_free(t);
     blood_curl_engine_free(e);
 }
 
 static void check_silence(void) {
     uint32_t real_version = version_number;
-    spell now[] = {{.seconds = 3, .piece = 64 * KB}, {.seconds = 3, .piece = 16 * KB, .word = 500}, {.seconds = 3, .piece = KB}, {.seconds = 3, .piece = 64 * KB, .waits = true}, {.seconds = 3, .piece = 64 * KB, .word = 100}, {.seconds = 3, .piece = 64 * KB, .ends = true}};
+    spell now[] = {
+        {.seconds = 3, .piece = 64 * KB},
+        {.seconds = 3, .piece = 16 * KB, .word = 500},
+        {.seconds = 3, .piece = KB},
+        {.seconds = 3, .piece = 64 * KB, .waits = true},
+        {.seconds = 3, .piece = 64 * KB, .word = 100},
+        {.seconds = 3, .piece = 64 * KB, .ends = true},
+        {.seconds = 3, .piece = 16 * KB, .word = 57},
+    };
     version_number = 0x081200;
-    busy_calls(now, 6);
+    busy_calls(now, 7);
     expect("a connection that keeps us busy for nothing is cut off", !now[0].lasted && now[0].used > 1.9 && now[0].used < 2.5);
     expect("some bytes of an answer now and then do not help it", !now[4].lasted);
     expect("the others in the same call are not", now[0].other_lasted);
     expect("neither is one whose answer has far more around it", now[1].lasted);
+    expect("or that pads each small HTTP/2 frame to the limit", now[6].lasted);
     expect("or that sends little", now[2].lasted);
     expect("or that only takes long", now[3].lasted);
     expect("or that takes long in many calls", now[5].lasted);
@@ -453,14 +554,14 @@ static void check_thread(void) {
         flooded_engine(&cut);
         /* In this time its parent reads far more than what comes before an answer. */
         usleep(300000);
-        _exit(cut ? 0 : 1);
+        _exit(cut && !double_cond_init ? 0 : 1);
     }
     forked = true;
     int status = -1;
     waitpid(child, &status, 0);
     child_gone = true;
     pthread_join(answered, NULL);
-    expect("a child process has a thread of its own", status == 0);
+    expect("a child process has a thread of its own", status == 0 && !double_cond_init);
     expect("which leaves the connections of its parent alone", lasted);
 
     bool cut[8], all = true;
