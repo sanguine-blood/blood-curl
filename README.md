@@ -95,11 +95,13 @@ On macOS, and on Linux with a libcurl before 8.8, a child process inherits two d
 
 If an HTTP/2 connection breaks during a batch, each request that is sent again opens a connection of its own, up to 64 to a server at a time.
 
-A server or proxy that keeps libcurl busy with what is no part of an answer is cut off. Until then it can hold up its own request and the others of its batch beyond any limit on their time, for about 0.2 seconds. Several of them add up. In gVisor, which does not count the bytes of a connection, none is cut off.
+A server or proxy that keeps libcurl busy with what is no part of an answer is cut off. Until then the rest of its batch waits, whatever the limits on time say. That is over within a few tenths of a second on Linux and takes up to 2 seconds on macOS. With libcurl 8.1 to 8.6, such as the 8.5 in Ubuntu 24.04, it can take 20 seconds. Several such connections add up.
+
+A server that sends such things in small portions, or with pieces of an answer in between, is not cut off. It can slow its batch down until its own request ends. That can be up to 10 seconds after its limit on macOS, and up to 40 with libcurl 8.1 to 8.6. So set limits, and keep requests to servers that you do not trust out of the batches of others. In gVisor, which does not count the bytes of a connection, only floods of TLS messages are cut off.
 
 An `https` answer that says nowhere how long it is has to end with TLS's own goodbye. Without that the call fails with `RequestError.BodyRead`, because somebody on the way may have cut the answer short.
 
-With a libcurl before 8.1, an answer over HTTP/2 that has no `Content-Length` can count as complete although its connection broke down in the middle of it. That takes a server that breaks the protocol, or a batch in which other answers from the same server were given up with many megabytes of them still on the way. `http_version: .Http1` avoids it.
+With a libcurl before 8.1, an answer over HTTP/2 that has no `Content-Length` can count as complete although its connection broke down in the middle of it. That takes a server that breaks the protocol, or a batch in which other answers from the same server were given up with many megabytes of them still on the way. With a libcurl before 7.88, several large uploads in a batch to one HTTP/2 server can stop on the way until a limit ends them. `http_version: .Http1` avoids both.
 
 Header values, bodies and proxy passwords are overwritten before their memory is freed, except in the buffers of the TLS library. With a libcurl before 8.12, such as the one in macOS, the headers of HTTP/2 requests stay behind too. `http_version: .Http1` avoids that.
 

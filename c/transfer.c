@@ -27,7 +27,6 @@ static bool is_interim(const bc_transfer *t) {
 static size_t on_head(char *line, size_t size, size_t count, void *user) {
     bc_transfer *t = user;
     size_t n = size * count;
-    t->home->heard += n;
     /* Trailers come through here too, after the body. They count, since curl remembers every one, and end up behind the head, where nobody reads them. */
     if (n > t->head_left) {
         t->fault = BC_FAULT_HEAD_SIZE;
@@ -106,6 +105,18 @@ static int on_connected(void *user, char *remote_ip, char *local_ip, int remote_
     return CURL_PREREQFUNC_OK;
 }
 
+/* How many messages of TLS that carry no data may come for a transfer in one call into curl. An honest server sends a handful. TLS libraries go on for as long as there are more, without a word to curl. */
+#define MESSAGES_MAX 1000
+
+/* `m` is a part of what TLS has received. */
+static void on_tls_message(bc_transfer *t, const uint8_t *m, size_t n) {
+    /* Data comes with the header of its record, and since TLS 1.3 with a byte for its type. */
+    if (n < 2 || (n == 5 && m[1] == 3)) return;
+    if (t->told_in != t->home->calls) t->messages = 0;
+    t->told_in = t->home->calls;
+    if (++t->messages == MESSAGES_MAX) bc_socket_cut(t->home, t);
+}
+
 /* The log is where every release says what it has written. CURLINFO_REQUEST_SIZE stays 0 in 8.7.1. */
 static int on_log(CURL *easy, curl_infotype type, char *text, size_t n, void *user) {
     static const char refused[] = "REFUSED_STREAM";
@@ -114,7 +125,11 @@ static int on_log(CURL *easy, curl_infotype type, char *text, size_t n, void *us
     /* What goes out while a connection is being made is for a proxy. */
     if ((type == CURLINFO_HEADER_OUT || type == CURLINFO_DATA_OUT) && t->sent) t->written = true;
     /* The server has promised that it did not look at the request, and curl is about to send it again. */
-    if (type == CURLINFO_TEXT && n >= sizeof refused - 1 && !memcmp(text, refused, sizeof refused - 1)) t->written = false;
+    if (type == CURLINFO_TEXT && n >= sizeof refused - 1 && !memcmp(text, refused, sizeof refused - 1)) {
+        t->written = false;
+        t->home->refused = true;
+    }
+    if (type == CURLINFO_SSL_DATA_IN) on_tls_message(t, (const uint8_t *)text, n);
     return 0;
 }
 
@@ -176,10 +191,7 @@ void bc_transfer_end(bc_transfer *t) {
     bc_call_enter(&c, e);
     /* What curl holds back for a paused transfer is never freed by libcurl 7.80 if others are using the connection, so curl has to get rid of it first. */
     if (t->paused) curl_easy_pause(t->easy, CURLPAUSE_CONT);
-    if (e) {
-        curl_multi_remove_handle(e->multi, t->easy);
-        e->transfers--;
-    }
+    if (e) curl_multi_remove_handle(e->multi, t->easy);
     curl_easy_cleanup(t->easy);
     bc_call_leave(&c);
     for (size_t i = 0; e && i < e->socket_count; i++)
@@ -259,10 +271,7 @@ CURLMcode blood_curl_transfer_start(bc_transfer *t, bc_engine *e) {
     if (!bc_watch_start() || curl_easy_setopt(t->easy, CURLOPT_HTTPHEADER, t->headers) || curl_easy_setopt(t->easy, CURLOPT_CLOSESOCKETFUNCTION, bc_socket_close) ||
         curl_easy_setopt(t->easy, CURLOPT_CLOSESOCKETDATA, e)) return CURLM_OUT_OF_MEMORY;
     CURLMcode rc = curl_multi_add_handle(e->multi, t->easy);
-    if (rc == CURLM_OK) {
-        t->home = e;
-        e->transfers++;
-    }
+    if (rc == CURLM_OK) t->home = e;
     return rc;
 }
 

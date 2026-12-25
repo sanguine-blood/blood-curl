@@ -32,18 +32,19 @@ priv const FAULT_CODING: u8 = 4
 /// The longest text from outside that an error repeats, in bytes.
 priv const OUTSIDE_MAX: u64 = 300
 
-/// Whether the character `n` can move a terminal's cursor, fake a line in a log, or hide or reorder what is next to it.
-priv fn misleads(n: u32) -> bool {
-    n < 0x20 || n >= 0x7f && n < 0xa0 || n == 0x61c || n >= 0x200b && n < 0x2010 || n >= 0x2028 && n < 0x202f || n >= 0x2060 && n < 0x2070 || n == 0xfeff
-}
+/// The first and last of each range of characters that move a terminal's cursor, fake a line in a log, reorder what is next to them, or do not show, although a program that reads the text gets them.
+priv const MISLEADING: [(u32, u32); 18] = [
+    (0, 0x1f), (0x7f, 0x9f), (0xad, 0xad), (0x34f, 0x34f), (0x61c, 0x61c), (0x115f, 0x1160), (0x17b4, 0x17b5), (0x180b, 0x180f), (0x200b, 0x200f),
+    (0x2028, 0x202e), (0x2060, 0x206f), (0x3164, 0x3164), (0xfe00, 0xfe0f), (0xfeff, 0xfeff), (0xffa0, 0xffa0), (0xfff0, 0xfffb), (0x1d173, 0x1d17a), (0xe0000, 0xe0fff),
+]
 
-/// `text` as an error can repeat it, when a server may have had a say in it. It is cut to a sensible length and has no character that [[misleads]].
+/// `text` as an error can repeat it, when a server may have had a say in it. It is cut to a sensible length and has nothing [[MISLEADING]].
 priv fn outside(text: str) -> str {
     let cut = text.floor_char_boundary(OUTSIDE_MAX)
     // Never grows, since it can hold a proxy's password until [[failure_of]] has looked at it.
     let out = std.text.with_capacity(cut + 4)
     for c in text[0..cut].chars() {
-        if !misleads(c) { out.push_char(c) }
+        if !MISLEADING[0..18].any({ r => c >= r.0 && c <= r.1 }) { out.push_char(c) }
     }
     if cut < text.len() { out.push(" ...") }
     out

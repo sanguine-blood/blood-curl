@@ -22,9 +22,9 @@ priv fn limit_first(a: Option<Limit>, b: Option<Limit>) -> Option<Limit> {
 }
 
 /// Fails once the scope is cancelled or `limit` has passed.
-priv fn limit_check(limit: Option<Limit>) fails { Failure } {
+priv fn limit_check(limit: Option<Limit>, now_ns: u64 = std.sync.wait_clock_ns()) fails { Failure } {
     if std.tasks.scope_cancelled() { fail .Request(.Cancelled) }
-    if limit is .Some(l) && std.sync.wait_clock_ns() >= l.at_ns { fail .Request(.Timeout { phase: l.phase }) }
+    if limit is .Some(l) && now_ns >= l.at_ns { fail .Request(.Timeout { phase: l.phase }) }
 }
 
 /// One curl multi handle and the wait slot that watches its sockets. Only one call uses it at a time.
@@ -34,6 +34,8 @@ priv linear struct Engine {
     ready: std.sync.WaitSource
     /// How often curl has been given a turn, so that a test can tell waiting from spinning.
     turns: u64
+    /// When the last of them began.
+    turned_ns: u64
 }
 
 /// The oldest libcurl that has all that the shim uses, as in `c/shim.h`.
@@ -54,7 +56,7 @@ priv fn engine_open() -> Engine needs { Native, std.sys.Poll } fails { Failure }
     let queue = std.os.from_raw(Native.engine_queue(raw))
     let ready = try slot.io(queue.borrow(), std.sys.Interest.of(.Readable))
     let _ = std.os.into_raw(move queue)
-    let engine = Engine { raw, slot, ready: std.sync.WaitSource.none(), turns: 0 }
+    let engine = Engine { raw, slot, ready: std.sync.WaitSource.none(), turns: 0, turned_ns: 0 }
     match ready {
         .Ok(src) => {
             engine.ready = src
@@ -84,6 +86,7 @@ priv fn engine_check(code: i32) needs { Native } fails { Failure } {
 /// Lets curl do all it can without waiting.
 priv fn engine_turn(mut e: Engine) needs { Native } fails { Failure } {
     e.turns += 1
+    e.turned_ns = std.sync.wait_clock_ns()
     engine_check(Native.engine_turn(e.raw))?
 }
 

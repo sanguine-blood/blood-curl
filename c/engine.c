@@ -12,8 +12,8 @@
 #include <sys/epoll.h>
 #endif
 
-/* How long a turn goes on to the next socket. One alone can take that long if its server floods us, and the limits are waiting. */
-#define TURN_NS 100000000
+/* How long a turn goes on to the next socket, since the limits are waiting. */
+#define TURN_NS INT64_C(100000000)
 
 int64_t bc_clock_ns(clockid_t id) {
     struct timespec t;
@@ -220,8 +220,7 @@ static void *engine_end(void *user) {
 void blood_curl_engine_free(bc_engine *e) {
     pthread_t thread;
     /* Somebody has to wait for the lookups. */
-    if (e->left && bc_thread_start(&thread, engine_end, e)) pthread_detach(thread);
-    else engine_end(e);
+    if (!e->left || !bc_thread_start(&thread, engine_end, e)) engine_end(e);
 }
 
 CURLMcode blood_curl_engine_host_limit(bc_engine *e, uint32_t n) { return curl_multi_setopt(e->multi, CURLMOPT_MAX_HOST_CONNECTIONS, (long)n); }
@@ -238,27 +237,41 @@ static void collect_finished(bc_engine *e) {
     }
 }
 
+/* Has curl look at one socket, in a call of its own for the thread in watch.c. Only one that does not end is a problem. */
+static CURLMcode socket_action(bc_engine *e, curl_socket_t fd, int events) {
+    int running;
+    bc_watch_enter(e);
+    return curl_multi_socket_action(e->multi, fd, events, &running);
+}
+
 CURLMcode blood_curl_engine_turn(bc_engine *e) {
     bc_call c;
     bc_call_enter(&c, e);
-    int64_t end = now_ns() + TURN_NS;
     CURLMcode rc = CURLM_OK;
-    int running;
     if (blood_curl_engine_due(e) == 0) {
         e->due_ns = -1;
-        rc = curl_multi_socket_action(e->multi, CURL_SOCKET_TIMEOUT, 0, &running);
+        rc = socket_action(e, CURL_SOCKET_TIMEOUT, 0);
     }
     /* Asked on every turn, since a kqueue without events left still reads as ready to whoever waits on it until it has said so. The turn ends when the first sockets come round again, since a fast server would otherwise put off the limits. */
     activity mark = {0}, next;
-    for (unsigned i = 0; rc == CURLM_OK && (i == 0 || now_ns() < end); i++) {
+    int64_t from = now_ns(), end = from + TURN_NS;
+    for (unsigned i = 0; rc == CURLM_OK && (i == 0 || from < end); i++) {
         /* Asking for one at a time puts it behind the others. If they came many at a time and the end of a turn left some over, those would be the last again in the next turn, and never be served while the first are busy. */
         int n = queue_take(e->queue, &next);
         if (n < 0 && errno != EINTR) e->broken = true;
         if (n < 1 || (i > 0 && next.fd == mark.fd && next.events == mark.events)) break;
         /* Moves on with every power of two, since a socket that has fallen silent does not come round again. */
         if ((i & (i - 1)) == 0) mark = next;
-        rc = curl_multi_socket_action(e->multi, next.fd, next.events, &running);
+        rc = socket_action(e, next.fd, next.events);
+        int64_t to = now_ns();
+        /* The others may have had their answers all the while. */
+        if (to - from > 10 * TURN_NS) end = to + TURN_NS;
+        from = to;
     }
+    /* libcurl 8.18 has OpenSSL read ahead. A request that is sent back can leave the answer to another inside, and no socket would tell of that. */
+    for (size_t i = e->refused ? e->socket_count : 0; rc == CURLM_OK && i-- > 0;)
+        if (i < e->socket_count) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
+    e->refused = false;
     collect_finished(e);
     bc_call_leave(&c);
     if (rc) e->broken = true;

@@ -15,8 +15,9 @@ pub fn main() -> u8 {
             "lookup" => check_lookup(s)
             "old" => check_old(s)
             "late" => check_late(s)
+            "blunt" => check_ends(s)
             "secrets" => check_secrets(s)
-            _ => check_descriptors(s) + check_cases(s) + check_http2(s) + check_repeats(s) + check_ends(s) + check_drops(s) + check_pipes(s)
+            _ => check_descriptors(s) + check_cases(s) + check_http2(s) + check_repeats(s) + check_ends(s) + check_tickets(s) + check_drops(s) + check_pipes(s)
         }
         if failures == 0 { 0 } else { 1 }
     }
@@ -143,6 +144,14 @@ priv fn check_http2(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.
             let got = [answer(a) for a in http.Client.execute_all([first.clone(), order(url, "gather 2 a"), order(url, "gather 2 b")], 2)]
             failures += verdict("a request that $what leaves its HTTP/2 connection to the others", if got[1] == "200 gather 2 a" && got[2] == "200 gather 2 b" { got[0].clone() } else { "$got" }, want)
         }
+        // They have far more around them than in them, and must not pass for a flood.
+        let crumbs = "200 ${std.text.repeat("x", 3000)}"
+        let got = "whole"
+        for a in http.Client.execute_all([http.ClientRequest.get(s.at("crumbs")) for _ in 0..100], 0) {
+            let one = answer(a)
+            if one != crumbs { got = move one }
+        }
+        failures += verdict("answers that come byte by byte", got, "whole")
         let big = std.text.repeat("0123456789", 300_000)
         failures += verdict("large bodies over HTTP/2, both ways", compared(ask(order(url, big)), "200 $big"), "same")
         failures += verdict("a slow reader over HTTP/2", compared(slowly(url, big) ?? "", big), "same")

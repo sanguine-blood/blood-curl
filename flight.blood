@@ -13,7 +13,7 @@ priv linear struct Flight {
     status: u16
     /// Whether the head has come and said that there is no body.
     bodyless: bool
-    /// Whether it has said that the body goes on for as long as the connection.
+    /// Whether it has said nothing of where the body ends. That is the end of the connection then, unless HTTP/2 has its own way.
     open_ended: bool
     headers_ms: u64
     idle_ms: u64
@@ -50,6 +50,8 @@ priv fn flight_close(move f: Flight) needs { Native } {
 /// The final head, once it is here. `f.limit` moves on with the request.
 priv fn flight_head(mut f: Flight, config: Config) -> Option<Head> needs { Native } fails { Failure } {
     let p = transfer_look(f.transfer)
+    let connected = f.connecting && p.sent != 0
+    if connected { f.connecting = false }
     if p.head != 0 {
         let raw = transfer_head(mut f.transfer, p.head_len)
         defer std.crypto.Wipe.wipe_in_place(mut raw)
@@ -64,10 +66,7 @@ priv fn flight_head(mut f: Flight, config: Config) -> Option<Head> needs { Nativ
         flight_excuse(f, p)?
         fail flight_failure(f, p, config)
     }
-    if p.sent != 0 && f.connecting {
-        f.connecting = false
-        f.limit = limit_first(limit_in(f.headers_ms, .Header), f.total)
-    }
+    if connected { f.limit = limit_first(limit_in(f.headers_ms, .Header), f.total) }
     .None
 }
 
@@ -99,7 +98,7 @@ priv fn flight_failure(f: Flight, p: Progress, config: Config) -> Failure needs 
 /// Whether the whole answer is here, which can still have to be read.
 priv fn flight_over(f: Flight) -> bool needs { Native } {
     let p = transfer_look(f.transfer)
-    f.bodyless || p.done != 0 && p.code == 0 && !(f.open_ended && p.torn != 0)
+    f.bodyless || p.done != 0 && p.code == 0 && !(f.open_ended && p.shares == 0 && p.torn != 0)
 }
 
 /// The next body bytes, `max` at most, or word that there are no more. `.None` while there is nothing to say.

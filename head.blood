@@ -6,7 +6,7 @@ priv linear struct Head {
     headers: http.ClientHeaders
     /// Whether the response ends here.
     bodyless: bool
-    /// Whether nothing but the end of the connection says where the body ends.
+    /// Whether it does not say where the body ends.
     open_ended: bool
 }
 
@@ -45,8 +45,7 @@ priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
         value.push_bytes(trim(line[colon + 1..line.len()]))
     }
     let framing = head_framing(if raw[0..8] == b"HTTP/1.0" { "HTTP/1.0" } else { "HTTP/1.1" }, status, headers, method)?
-    // HTTP/2 has its own way to end a body.
-    Head { status, headers, bodyless: framing is .Empty, open_ended: framing is .UntilClose && raw[0..6] != b"HTTP/2" }
+    Head { status, headers, bodyless: framing is .Empty, open_ended: framing is .UntilClose }
 }
 
 /// Where the body of a response ends. Refuses a head that is not clear about it, which `http.ClientFetch` does too. libcurl makes the best of it, and what that is depends on the release.

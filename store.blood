@@ -22,8 +22,7 @@ priv linear enum SlotState {
     Failed { error: http.ClientError }
 }
 
-priv fn store_new(config: Config) -> std.sync.Mutex<Store> needs { Native } {
-    Native.client_open()
+priv fn store_new(config: Config) -> std.sync.Mutex<Store> {
     std.sync.Mutex.new(Store { mint: http.next_client_issuer(), slots: Vec.new_linear(), free: [], pool: pool_new(config.max_idle) })
 }
 
@@ -35,7 +34,6 @@ priv fn store_close(move store: std.sync.Mutex<Store>) needs { Native, std.sys.P
         state_close(move state)
     }
     pool_close(move pool)
-    Native.client_close()
 }
 
 priv fn state_close(move s: SlotState) needs { Native, std.sys.Poll } {

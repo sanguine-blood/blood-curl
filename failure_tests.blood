@@ -172,7 +172,12 @@ test "a transfer coding other than chunked ends the answer before its body" {
 
 test "what comes from outside is cleaned and cut before an error repeats it" {
     assert outside("a\u{1b}]0;x\u{7}\r\nb\u{9b}2J\u{7f}c é") == "a]0;xb2Jc é"
-    // Line breaks, changes of direction and what has no width.
+    // Line breaks, changes of direction and what does not show.
+    for n in [0xadu32, 0x34f, 0x115f, 0x17b4, 0x180e, 0x3164, 0xfe0f, 0xffa0, 0xfff9, 0x1d173, 0xe0041, 0xe0100] {
+        let text = std.text.with_capacity(8)
+        text.push_char(std.text.Char(n))
+        std.test.assert_eq("$n", outside("a${text}b"), "ab")
+    }
     assert outside("a\u{2028}b\u{2029}c\u{202e}d\u{202c}e\u{2066}f\u{2069}g\u{200b}h\u{200f}i\u{61c}j\u{2060}k\u{feff}l‐—…") == "abcdefghijkl‐—…"
     let long = outside(std.text.repeat("é", 1000))
     assert long.len() == 304 && long.ends_with("é ...")

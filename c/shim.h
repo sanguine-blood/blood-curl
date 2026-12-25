@@ -57,11 +57,8 @@ typedef struct {
     bc_transfer *opener; /* until it is up, and for as long as that is there */
     bool up;             /* past the point where a request can go out on it */
     bool cut;            /* shut down for sending without end */
-    uint64_t read_before; /* what curl had read from it at the first look at the call */
-    uint64_t read_last;   /* and at the last */
-    uint32_t grew;        /* at how many looks that was more than before */
-    int64_t cost_ns;      /* the processor time that went by between those */
-    bc_ends ends;         /* once it is up */
+    uint64_t read; /* what curl had read from it when `seen_heard` was noted */
+    bc_ends ends;  /* once it is up */
 } bc_socket;
 
 typedef struct bc_engine bc_engine;
@@ -71,8 +68,8 @@ struct bc_engine {
     int64_t due_ns; /* when curl wants its timeout call, on CLOCK_MONOTONIC; negative for never */
     bc_transfer *left; /* freed by the caller, but not yet by curl, which would have waited for a name lookup */
     bool broken; /* a turn has failed, or a socket could not be watched */
-    atomic_uint_least64_t heard; /* bytes of heads and bodies that curl has handed on */
-    atomic_uint transfers; /* started and not ended */
+    bool refused; /* a server has sent a request back since the last turn */
+    atomic_uint_least64_t heard; /* bytes of bodies that curl has handed on */
     /* The rest is under the lock in watch.c. Only the thread that uses the engine changes the list. */
     bc_socket *sockets;
     size_t socket_count;
@@ -80,10 +77,10 @@ struct bc_engine {
     bc_engine *next;
     uint64_t calls; /* odd during a call into curl */
     pthread_t caller; /* who made it */
-    uint64_t looked_at; /* the last of them that the thread has seen */
-    uint32_t looks; /* how often it has looked closely at that one */
-    uint64_t heard_before; /* `heard` at the first of these looks */
-    int64_t cpu_last; /* what the caller had used of its processor at the last of them */
+    /* What the thread found when that call was new to it, or when it last had to judge it. */
+    uint64_t seen_call;
+    uint64_t seen_heard;
+    int64_t seen_cpu; /* how long the caller had had a processor */
 };
 
 /* Goes around every call in which curl can read or write. Has it watched, and keeps a write to a closed peer from killing the process, whatever the program did with SIGPIPE. */
@@ -122,16 +119,14 @@ bool bc_engine_hung_up(const bc_engine *e, const bc_ends ends);
 
 /* watch.c */
 
-/* pthread_create for a thread of the library's own, which leaves all signals to the program's. */
+/* pthread_create for a thread of the library's own, which nobody waits for and which leaves all signals to the program's. */
 bool bc_thread_start(pthread_t *out, void *(*run)(void *), void *user);
-/* Starts the thread that ends floods, if it is not there. */
+/* Starts the thread that ends floods, if it is not there. It stays, and sleeps while nobody is in a call. */
 bool bc_watch_start(void);
-/* Around the life of a client, whose engines may come and go. Without one, each new engine would start a thread again. */
-void blood_curl_client_open(void);
-void blood_curl_client_close(void);
-/* The engines that there are. The thread goes with the last, once there is no client either. */
+/* The engines that there are. */
 void bc_watch_add(bc_engine *e);
 void bc_watch_remove(bc_engine *e);
+/* Again before the leave, it ends one call and begins another. */
 void bc_watch_enter(bc_engine *e);
 void bc_watch_leave(bc_engine *e);
 /* Adds to the engine's sockets, or returns false when memory runs out. */
@@ -140,7 +135,9 @@ bool bc_socket_opened(bc_engine *e, curl_socket_t fd, bc_transfer *opener);
 void bc_socket_up(bc_engine *e, const bc_transfer *t, int port);
 /* CURLOPT_CLOSESOCKETFUNCTION, with the engine as its data. */
 int bc_socket_close(void *user, curl_socket_t fd);
-/* Whether the connection that `t` was on, or was making, has been cut off. */
+/* Cuts off the connection that `t` is on, or is making. */
+void bc_socket_cut(bc_engine *e, const bc_transfer *t);
+/* Whether that has been done to it. */
 bool bc_socket_was_cut(bc_engine *e, const bc_transfer *t);
 
 /* transfer.c */
@@ -183,6 +180,8 @@ struct bc_transfer {
     bool reused;
     bool shares;
     bool torn;
+    uint64_t told_in; /* the last call into curl in which a message of TLS came for it */
+    uint32_t messages; /* and how many did */
     bc_ends ends;
     char refused[INET6_ADDRSTRLEN]; /* the last address that `public_only` kept us from */
     char error[CURL_ERROR_SIZE];

@@ -142,11 +142,82 @@ def raw(conn, _):
     hang_up(conn)
 
 
+class Boxed:
+    """A server's side of TLS that sends nothing before `flush`, so that the client gets all of it in one go."""
+
+    def __init__(self, conn, tls):
+        self.conn, self.came, self.leaving = conn, ssl.MemoryBIO(), ssl.MemoryBIO()
+        inside = tls.wrap_bio(self.came, self.leaving, server_side=True)
+        self.write = inside.write
+        self.read = lambda: self.step(inside.read)
+        self.step(inside.do_handshake)
+
+    def step(self, act):
+        while True:
+            try:
+                return act()
+            except ssl.SSLWantReadError:
+                self.flush()
+                self.came.write(self.conn.recv(65536))
+
+    def flush(self):
+        self.conn.sendall(self.leaving.read())
+
+
+def ticketed(n):
+    """Answers a request after `n` tickets for later connections."""
+    tls = context("good", oldest=V.TLSv1_3)
+    tls.num_tickets = n
+
+    def talk(conn, _):
+        box = Boxed(conn, tls)
+        box.read()
+        box.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+        box.flush()
+        hang_up(conn)
+
+    return talk
+
+
 DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6, 7, 8
 END_STREAM = ACK = 1
 END_HEADERS = 4
 OK = b"\x88"  # `:status: 200`
 CONNECTION = b"connection", b"!\xea\xa8\xa4I\x8fW"  # the name of a header, as it is and in the Huffman code
+
+
+def frame(kind, flags, on, data=b""):
+    return struct.pack(">I", len(data))[1:] + bytes([kind, flags]) + struct.pack(">I", on) + data
+
+
+CRUMBS = 100, 3000  # how many requests it takes, and the length of each answer
+
+
+def crumbs(conn, _):
+    """Answers many requests at once, as a server would that sends each byte on its own as soon as it has it."""
+    box, asked, data = Boxed(conn, context("good", protocols=("h2",))), [], b""
+    box.write(frame(SETTINGS, 0, 0))
+    while len(asked) < CRUMBS[0]:
+        data += box.read()
+        at = 24  # after the client's preface
+        while len(data) >= at + 9 and len(data) >= (end := at + 9 + int.from_bytes(data[at : at + 3], "big")):
+            if data[at + 3] == HEADERS:
+                asked.append(int.from_bytes(data[at + 5 : at + 9], "big"))
+            at = end
+        asked = sorted(set(asked))
+    box.write(frame(SETTINGS, ACK, 0))
+    for on in asked:
+        box.write(frame(HEADERS, END_HEADERS, on, OK))
+    crumb = [frame(DATA, 0, on, b"x") for on in asked]
+    for _ in range(CRUMBS[1]):
+        for each in crumb:
+            box.write(each)
+    for on in asked:
+        box.write(frame(DATA, END_STREAM, on))
+    box.flush()
+    # An older libcurl can lose the end of the answers if the connection ends without a goodbye.
+    while conn.recv(65536):
+        pass
 
 
 def http2(conn, number):
@@ -156,9 +227,6 @@ def http2(conn, number):
     rooms, bodies, waiting, gathered = {}, {}, {}, []
     last = 2**31  # the last request to take
     asked_for = None  # what to tell once the connection is closed
-
-    def frame(kind, flags, on, data=b""):
-        return struct.pack(">I", len(data))[1:] + bytes([kind, flags]) + struct.pack(">I", on) + data
 
     def send(*what):
         conn.sendall(frame(*what))
@@ -372,6 +440,9 @@ lines = [
     serve("raw", None, raw),
     serve("raw-1.2", context("good", newest=V.TLSv1_2), raw),
     serve("raw-1.3", context("good", oldest=V.TLSv1_3), raw),
+    serve("few-tickets", None, ticketed(50)),
+    serve("many-tickets", None, ticketed(5000)),
+    serve("crumbs", None, crumbs),
     serve("drop", None, drop),
     serve("drop-1.2", context("good", newest=V.TLSv1_2), drop),
     serve("drop-1.3", context("good", oldest=V.TLSv1_3), drop),

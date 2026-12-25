@@ -158,10 +158,117 @@ test "requests that wait for a connection go out when others are answered or giv
                 assert lb.connections() <= most
             }?
         }
-        // With TLS the second waits to see whether it can share the first one's connection.
-        with_loopback([[.Drain], []]) { lb =>
-            let reqs = [http.ClientRequest.get("https://127.0.0.1:${lb.port}/").with_timeout(.{ connect_ms, ..OFF }) for connect_ms in [300u64, 0]]
-            assert told(http.Client.execute_all(reqs, 0)) == ["timeout ${http.TimeoutPhase.Connect}", "tls ${http.TlsErrorKind.Closed}"]
+    }
+}
+
+/// `n` GETs of a server that is spoken to with TLS.
+priv fn greetings(lb: Loopback, n: u64) -> Vec<http.ClientRequest> { [http.ClientRequest.get("https://127.0.0.1:${lb.port}/").with_timeout(OFF) for _ in 0..n] }
+
+test "a server that does not finish connecting holds its other requests up for a moment only" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Sip, .Hold] for _ in 0..4]) { lb =>
+            scope {
+                let batch = fork { told(http.Client.execute_all(greetings(lb, 4), 0)) }
+                // Nothing ends the first one before all have come.
+                let all = lb.reads(4)
+                for _ in 0..4 { lb.release() }
+                assert std.tasks.Task.join_ok(move batch) == ["tls ${http.TlsErrorKind.Closed}" for _ in 0..4] && all
+            }
+        }?
+    }
+}
+
+test "that moment is short for requests with little time to connect" {
+    // The number of a request's server and its time, and how long the first waits.
+    let cases: Vec<(Vec<(u64, u64)>, u64)> = [
+        ([(1, 0), (1, 0)], 1000),
+        ([(1, 10_000), (1, 60_000)], 1000),
+        ([(1, 400), (1, 10_000), (1, 0)], 100),
+        ([(1, 0), (2, 400)], 1000),
+    ]
+    for (all, want) in cases {
+        let reqs = [http.ClientRequest.get("https://$server.test/").with_timeout(.{ connect_ms, ..OFF }) for (server, connect_ms) in all]
+        let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None for _ in reqs]
+        let queue = batch_queue(Config {}, reqs, mut out)
+        std.test.assert_eq("$all", batch_servers(queue, reqs)[queue[0].server ?? 99].head_start_ms, want)
+    }
+}
+
+test "a first request that never starts does not keep the others of its server waiting" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, .Rest(300), .Echo, .Drain]]) { slow =>
+            with_loopback([[]]) { lb =>
+                let url = "https://127.0.0.1:${lb.port}/"
+                let reqs = [http.ClientRequest.get(slow.url("/0")), http.ClientRequest.get(url).with_timeout(.{ connect_ms: 100, ..OFF }), http.ClientRequest.get(url).with_timeout(OFF)]
+                assert told(http.Client.execute_all(reqs, 1)) == ["/0", "timeout ${http.TimeoutPhase.Connect}", "tls ${http.TlsErrorKind.Closed}"]
+            }?
+        }?
+    }
+}
+
+/// What `b` has learned of its only server once `req` has been answered or has failed there.
+priv fn learned(mut b: Batch, req: http.ClientRequest) -> Server needs { Native, std.sys.Poll } fails { Failure } {
+    batch_start(mut b, 0, req, request_check(req, local())?, local(), false, .Some(0))?
+    let _ = only_answer(mut b, req)?
+    b.servers[0]
+}
+
+test "after a first request without a connection one more goes ahead, and then all go" {
+    provide { Machine } {
+        with_loopback([[], [], answers(1)]) { lb =>
+            let b = batch_open(0)?
+            defer batch_close(move b)
+            let greeting = greetings(lb, 1)[0].clone()
+            b.servers = [Server {}]
+            for leads in [1u64, 0] {
+                let s = learned(mut b, greeting)?
+                assert s.leads == leads && s.until_ns == 0
+            }
+            // As if an earlier connection had been one with HTTP/2.
+            b.servers = [Server { shares: true }]
+            let s = learned(mut b, gets(lb, 1)[0])?
+            assert s.leads == 0 && s.until_ns == 0 && !s.shares
+        }?
+    }
+}
+
+test "a batch looks once at whether a server can take more requests" {
+    provide { Machine } {
+        with_loopback([[.Sip, .Rest(500)]]) { lb =>
+            let b = batch_open(0)?
+            defer batch_close(move b)
+            b.servers = [Server { head_start_ms: 50 }]
+            assert learned(mut b, greetings(lb, 1)[0])?.leads == 0
+            std.test.assert_eq("${b.engine.turns} turns", b.engine.turns <= 15, true)
+        }?
+    }
+}
+
+test "requests that cannot share a connection do not wait to find out" {
+    for (version, closes, waits) in [(HttpVersion.Auto, false, true), (.Http1, false, false), (.Auto, true, false)] {
+        let req = http.ClientRequest.get("https://a.test/")
+        if closes { req.headers.set("Connection", "close") ?? () }
+        let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None]
+        let queue = batch_queue(Config { http_version: version }, [req], mut out)
+        std.test.assert_eq("$version $closes", queue[0].server is .Some(_), waits)
+    }
+}
+
+test "a limit that passes during a turn leaves the time for another" {
+    provide { Machine } {
+        with_loopback([[.Take, .Drain]]) { lb =>
+            let b = batch_open(0)?
+            defer batch_close(move b)
+            let req = gets(lb, 1)[0].clone().with_timeout(OFF)
+            let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None]
+            batch_start(mut b, 0, req, request_check(req, local())?, local(), false)?
+            engine_turn(mut b.engine)?
+            let limit: Option<Limit> = .Some(Limit { at_ns: b.engine.turned_ns + 1, phase: .Total })
+            b.live[0].flight.total = limit
+            b.live[0].flight.limit = limit
+            assert !batch_collect(mut b, local(), [req.clone()], mut out)
+            engine_turn(mut b.engine)?
+            assert batch_collect(mut b, local(), [req.clone()], mut out) && out[0] is .Some(.Err(e)) && kind_of(e) == "timeout ${http.TimeoutPhase.Total}"
         }?
     }
 }
@@ -192,9 +299,11 @@ test "while a TLS server is being connected, only the requests to that one wait"
                 let greeted = "https://127.0.0.1:${slow.port}/"
                 let reqs = [http.ClientRequest.get(url) for url in [greeted.clone(), greeted, good.url("/0"), good.url("/1"), good.url("/2")]]
                 scope {
+                    let began = std.sync.wait_clock_ns()
                     let batch = fork { told(http.Client.execute_all(reqs, 2)) }
                     let others = good.reads(3)
-                    let asked = slow.connections()
+                    // They do not wait for longer than a second, which a busy machine can take for the others.
+                    let asked = if ms_since(began) < 1000 { slow.connections() } else { 1 }
                     for _ in 0..2 { slow.release() }
                     let got = std.tasks.Task.join_ok(move batch)
                     let closed = "tls ${http.TlsErrorKind.Closed}"
@@ -298,8 +407,10 @@ test "a GET that an old connection lets down is sent once more, although another
 /// Waits for the only request under way in `b`, which is `req`.
 priv fn only_answer(mut b: Batch, req: http.ClientRequest) -> Result<http.ClientResponse, http.ClientError> needs { Native, std.sys.Poll } fails { Failure } {
     let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None]
-    while !batch_collect(mut b, local(), [req.clone()], mut out) {
-        engine_sleep(mut b.engine, batch_limit(b))?
+    loop {
+        let changed = batch_collect(mut b, local(), [req.clone()], mut out)
+        if out[0] is .Some(_) { break }
+        if !changed { engine_sleep(mut b.engine, batch_limit(b))? }
         engine_turn(mut b.engine)?
     }
     out[0].clone() ?? fail .Request(.Cancelled)

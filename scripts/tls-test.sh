@@ -116,6 +116,7 @@ client_with lookup || status=$?
 client_with lookup NO_QUICK_EXIT=1 || status=$?
 client_with narrow || status=$?
 client_with late || status=$?
+if [ "$(uname)" = Linux ]; then client_with blunt || status=$?; fi
 # The runtime would otherwise keep freed memory to itself. The sanitizers have a `free` of their own.
 if [[ "$*" != *san* ]]; then client_with secrets BLOOD_RT_NOCACHE=1 || status=$?; fi
 if [ "$status" -ne 0 ]; then echo "tls-test: failed with status $status. The servers' side is in $work/server.log" >&2; fi

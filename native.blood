@@ -33,8 +33,6 @@ pub shareable extern service Native {
     priv fn version() -> std.ffi.CStr = "blood_curl_version";
     priv fn version_number() -> u32 = "blood_curl_version_number";
     priv fn uptime_ns() -> u64 = "blood_curl_uptime_ns";
-    priv fn client_open() = "blood_curl_client_open";
-    priv fn client_close() = "blood_curl_client_close";
     priv fn engine_new() -> Option<EngineRef> = "blood_curl_engine_new";
     priv fn engine_free(e: EngineRef) = "blood_curl_engine_free";
     priv fn engine_host_limit(e: EngineRef, n: u32) -> i32 = "blood_curl_engine_host_limit";
