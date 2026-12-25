@@ -73,6 +73,16 @@ test "a head ends at an empty line and at nothing that looks like one" {
             .Err(f) => assert f is .Malformed { .. }
         }
     }
+    for incomplete in ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r"] {
+        match try head_parse(std.bytes.of_str(incomplete), .Get) {
+            .Ok(head) => {
+                let Head { headers, .. } = move head
+                headers_wipe(mut headers)
+                assert false
+            }
+            .Err(f) => assert f is .Malformed { .. }
+        }
+    }
 }
 
 test "a status line has a version we know and three digits" {

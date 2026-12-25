@@ -177,7 +177,8 @@ static int on_socket(CURL *easy, curl_socket_t fd, int what, void *user, void *a
 static int on_timer(CURLM *multi, long ms, void *user) {
     (void)multi;
     bc_engine *e = user;
-    e->due_ns = ms < 0 ? -1 : now_ns() + (int64_t)ms * 1000000;
+    int64_t now = now_ns();
+    e->due_ns = ms < 0 ? -1 : ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + (int64_t)ms * 1000000;
     return 0;
 }
 
@@ -248,7 +249,7 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
     bc_call c;
     bc_call_enter(&c, e);
     CURLMcode rc = CURLM_OK;
-    if (blood_curl_engine_due(e) == 0) {
+    if (e->due_ns >= 0 && e->due_ns <= now_ns()) {
         e->due_ns = -1;
         rc = socket_action(e, CURL_SOCKET_TIMEOUT, 0);
     }
@@ -269,10 +270,12 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
         from = to;
     }
     /* libcurl 8.18 has OpenSSL read ahead. A request that is sent back can leave the answer to another inside, and no socket would tell of that. */
-    bool refused = e->refused;
-    e->refused = false;
-    for (size_t i = refused ? e->socket_count : 0; rc == CURLM_OK && i-- > 0;)
-        if (i < e->socket_count && e->sockets[i].fd >= 0) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
+    for (unsigned pass = 0; rc == CURLM_OK && e->refused && (pass == 0 || from < end); pass++) {
+        e->refused = false;
+        for (size_t i = e->socket_count; rc == CURLM_OK && i-- > 0;)
+            if (i < e->socket_count && e->sockets[i].fd >= 0) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
+        from = now_ns();
+    }
     collect_finished(e);
     bc_call_leave(&c);
     if (rc) e->broken = true;
@@ -282,6 +285,7 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
 bool blood_curl_engine_sound(const bc_engine *e) { return !e->broken; }
 
 uint64_t blood_curl_engine_due(const bc_engine *e) {
+    if (e->refused) return 0;
     if (e->due_ns < 0) return UINT64_MAX;
     int64_t left = e->due_ns - now_ns();
     return left > 0 ? (uint64_t)left : 0;

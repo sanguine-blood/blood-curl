@@ -41,8 +41,9 @@ static size_t on_head(char *line, size_t size, size_t count, void *user) {
         t->fault = BC_FAULT_MEMORY;
         return 0;
     }
+    t->home->heard += n;
     /* For curl, a line that starts like this ends the head, even if there is more in it. */
-    if (n > 0 && (line[0] == '\r' || line[0] == '\n')) {
+    if (n > 0 && line[n - 1] == '\n' && (line[0] == '\r' || line[0] == '\n')) {
         if (is_interim(t)) bc_buffer_reset(&t->head);
         else t->head_done = true;
     }

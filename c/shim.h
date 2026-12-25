@@ -71,7 +71,7 @@ struct bc_engine {
     bc_transfer *left; /* freed by the caller, but not yet by curl, which would have waited for a name lookup */
     bool broken; /* a turn has failed, or a socket could not be watched */
     bool refused; /* a server has sent a request back since the last turn */
-    atomic_uint_least64_t heard; /* bytes of bodies that curl has handed on */
+    atomic_uint_least64_t heard; /* bytes of answers (headers and bodies) that curl has handed on */
     /* The rest is under the lock in watch.c. Only the thread that uses the engine changes the list. */
     bc_socket *sockets;
     size_t socket_count;
@@ -133,7 +133,7 @@ void bc_watch_enter(bc_engine *e);
 void bc_watch_leave(bc_engine *e);
 /* Adds to the engine's sockets, or returns false when memory runs out. */
 bool bc_socket_opened(bc_engine *e, curl_socket_t fd, bc_transfer *opener);
-/* `t` can send its request, on the connection from `port`. */
+/* `t` can send its request, on the connection with those endpoints. */
 void bc_socket_up(bc_engine *e, const bc_transfer *t, const char *local_ip, int local_port, const char *remote_ip, int remote_port);
 /* `t` is being freed. Clears its opener pointer, and drops any cut setup socket already closed. */
 void bc_socket_forget(bc_engine *e, const bc_transfer *t);

@@ -116,9 +116,35 @@ test "a batch request whose deadline expires before its first turn is not sent" 
             // Simulate preparation of later requests outlasting request 0's deadline before the first turn.
             b.live[0].flight.limit = .Some(Limit { at_ns: 1, phase: .Total })
             b.live[0].flight.total = .Some(Limit { at_ns: 1, phase: .Total })
-            batch_expire_fresh(mut b, 0, reqs, mut out)
+            batch_expire_fresh(mut b, reqs, mut out)
             assert b.live.len() == 0 && lb.connections() == 0
             assert out[0] is .Some(.Err(.Request { kind: .Timeout { phase: .Total }, .. }))
+        }?
+    }
+}
+
+test "a stale retry pushed during batch_collect stays guarded before its first turn" {
+    provide { Machine } {
+        with_loopback([[.Take, .Echo, .Take], [.Take, .Echo, .Drain]]) { lb =>
+            let b = batch_open(1)?
+            defer batch_close(move b)
+            let reqs = [http.ClientRequest.get(lb.url("/0")), http.ClientRequest.get(lb.url("/1"))]
+            let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None, .None]
+            batch_start(mut b, 0, reqs[0], request_check(reqs[0], local())?, local(), false, .None)?
+            let _ = only_answer(mut b, reqs[0])?
+            batch_start(mut b, 1, reqs[1], request_check(reqs[1], local())?, local(), false, .None)?
+            loop {
+                engine_turn(mut b.engine)?
+                b.fresh_from = b.live.len()
+                let changed = batch_collect(mut b, local(), reqs, mut out)
+                if changed && b.live.len() == 1 && b.fresh_from == 0 { break }
+                if !changed { engine_sleep(mut b.engine, batch_limit(b))? }
+            }
+            // The retry has not had a turn yet; expiring it before the next turn prevents opening a second connection.
+            b.live[0].flight.limit = .Some(Limit { at_ns: 1, phase: .Total })
+            assert batch_expire_fresh(mut b, reqs, mut out)
+            assert b.live.len() == 0 && lb.connections() == 1
+            assert out[1] is .Some(.Err(.Request { kind: .Timeout { phase: .Total }, .. }))
         }?
     }
 }
