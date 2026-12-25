@@ -72,6 +72,7 @@ curl_socket_t bc_dial(void *user, curlsocktype purpose, struct curl_sockaddr *to
     (void)purpose;
     bc_transfer *t = user;
     t->looking_up = false;
+    t->ends[0] = '\0';
     if (refuses(t, &to->addr) || !bc_transfer_may_go_out(t)) return CURL_SOCKET_BAD;
     t->fault = BC_FAULT_NONE;
     t->refused[0] = '\0';

@@ -157,7 +157,7 @@ priv fn split_proxy_address(address: view str, default_port: u16) -> Option<(vie
 }
 
 priv fn parse_port_bytes(b: [u8]) -> Option<u16> {
-    if b.is_empty() || b.len() > 5 || b[0] == '0' { return .None }
+    if b.is_empty() || b.len() > 5 { return .None }
     let v: u64 = 0
     for c in b {
         if c < '0' || c > '9' { return .None }
@@ -224,9 +224,38 @@ priv fn is_ipv6_bytes(b: [u8]) -> bool {
 
 priv fn is_host_char(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' }
 
+priv fn is_ipv4_part(part: [u8]) -> bool {
+    if part.is_empty() { return false }
+    if part.len() >= 2 && part[0] == '0' && (part[1] == 'x' || part[1] == 'X') {
+        for i in 2..part.len() {
+            let c = part[i]
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+        }
+        return true
+    }
+    for c in part {
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn looks_like_ipv4_bytes(b: [u8]) -> bool {
+    let parts: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let dot = std.bytes.find_byte(b, i, b.len(), '.')
+        if !is_ipv4_part(b[i..dot]) { return false }
+        parts += 1
+        if dot == b.len() { break }
+        if dot + 1 == b.len() { return false }
+        i = dot + 1
+    }
+    parts >= 1 && parts <= 4
+}
+
 priv fn is_hostname_bytes(b: [u8]) -> bool {
     let end = if b.len() > 1 && b[b.len() - 1] == '.' { b.len() - 1 } else { b.len() }
-    if end == 0 || end > 253 { return false }
+    if end == 0 || end > 253 || looks_like_ipv4_bytes(b[0..end]) { return false }
     let i: u64 = 0
     let last_all_digits = false
     while i < end {
