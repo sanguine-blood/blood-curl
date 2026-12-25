@@ -27,7 +27,7 @@ static bool is_interim(const bc_transfer *t) {
 static size_t on_head(char *line, size_t size, size_t count, void *user) {
     bc_transfer *t = user;
     size_t n = size * count;
-    /* Trailers come through here too, after the body. They count, since curl remembers every one, and end up behind the head, where nobody reads them. */
+    /* Trailers come through here too, after the body. They count against `head_left`, since curl remembers every one, and are not added to `head`. */
     if (n > t->head_left) {
         t->fault = BC_FAULT_HEAD_SIZE;
         return 0;

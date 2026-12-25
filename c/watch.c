@@ -111,7 +111,7 @@ static void tick(void) {
 #ifdef __APPLE__
     pthread_cond_timedwait_relative_np(&wake, &lock, &(struct timespec){.tv_nsec = TICK_NS});
 #else
-    struct timespec end;
+    struct timespec end = {0};
     clock_gettime(CLOCK_MONOTONIC, &end);
     end.tv_nsec += TICK_NS;
     if (end.tv_nsec >= 1000000000) {
@@ -168,15 +168,16 @@ bool bc_watch_start(void) {
     pthread_mutex_lock(&lock);
     if (!running) {
         pthread_condattr_t how;
-        pthread_condattr_init(&how);
+        if (pthread_condattr_init(&how) == 0) {
 #ifndef __APPLE__
-        pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
+            pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
 #endif
-        if (pthread_cond_init(&wake, &how) == 0) {
-            running = bc_thread_start(&thread, watch, NULL);
-            if (!running) pthread_cond_destroy(&wake);
+            if (pthread_cond_init(&wake, &how) == 0) {
+                running = bc_thread_start(&thread, watch, NULL);
+                if (!running) pthread_cond_destroy(&wake);
+            }
+            pthread_condattr_destroy(&how);
         }
-        pthread_condattr_destroy(&how);
     }
     bool now = running;
     pthread_mutex_unlock(&lock);
@@ -279,8 +280,8 @@ int bc_socket_close(void *user, curl_socket_t fd) {
     for (size_t i = 0; i < e->socket_count; i++) {
         bc_socket *s = &e->sockets[i];
         if (s->fd != fd) continue;
-        /* One that was cut off stays, for the transfers that are yet to hear of it. */
-        if (s->cut) s->fd = -1;
+        /* One that was cut off stays while a transfer can still ask about it. */
+        if (s->cut && (s->up || s->opener)) s->fd = -1;
         else *s = e->sockets[--e->socket_count];
         break;
     }

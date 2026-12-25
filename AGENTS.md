@@ -50,7 +50,7 @@ No gate has an old libcurl. On Linux, `LD_LIBRARY_PATH` runs the tests and the T
 - A turn asks its queue for one socket at a time and begins with no other after 100 ms. What it has begun can take longer, and libcurl 8.18 serves every connection with waiting data in one call. Asked for several at once, the queue would give the same ones first in the next turn, and the rest would starve while those are busy. A call of more than a second does not count, so that the others are served before anybody looks at their limits.
 - A socket is on its engine's list from `bc_dial` to `bc_socket_close`, and its number leaves it before that is free again. One that was cut off stays without a number, so that every request on it can say why it failed, until another connection with the same ends is up. Only the thread that uses the engine changes the list, under the lock in `c/watch.c`. No other lock is taken and nothing of curl's is called under that lock.
 - An engine that is not `sound` any more takes no further request.
-- In a batch, one request to each `https` server goes ahead. The others wait until it has a connection, since its TLS tells whether that can carry them too. They wait for a second at most, or for a quarter of the shortest time that one of them has to connect. If the first ends without a connection, one more goes ahead. `PIPEWAIT` is set only if the last connection to the server spoke HTTP/2. With any other, libcurl 8.18 can hold back every request until the one before it has its whole answer, and so it does with those that have been started when a server changes to HTTP/1.1.
+- In a batch, one request to each `https` server goes ahead. The others wait until it has a connection, since its TLS tells whether that can carry them too. They wait for a second at most, or for a quarter of the time left to the earliest connect or total limit among them. If the first ends without a connection, one more goes ahead. `PIPEWAIT` is set only if the last connection to the server spoke HTTP/2. With any other, libcurl 8.18 can hold back every request until the one before it has its whole answer, and so it does with those that have been started when a server changes to HTTP/1.1.
 - A limit in a batch is held against the moment when the last turn began. What came before that has been taken in, and what came during the turn gets another.
 - The empty `Expect:` header comes first. It keeps curl from waiting for a 100 and from starting over after a 417.
 - The age of an idle connection is measured with `Native.uptime_ns`, which counts the time that the computer sleeps. Every limit goes by `std.sync.wait_clock_ns`, which does not.
@@ -76,14 +76,3 @@ No gate has an old libcurl. On Linux, `LD_LIBRARY_PATH` runs the tests and the T
 - Files stay under 600 lines. The C compiles without warnings on both platforms, which a gate checks. `package.blood` does not ask for warnings, because its flags go into the build of every program that uses the library.
 - No symbolic links in the repository. Blood neither loads nor fetches a package that has one, which is why `CLAUDE.md` is a file that imports this one.
 - Comments and prose are never wrapped by hand.
-
-## While it is being finished
-
-This section goes when the work is done.
-
-- The job is in `/Users/steve/dev/blood-work/handoff/blood-curl.md`. Read it whole before the first change, and again after a break or when your context was shortened.
-- Write only here, in `/Users/steve/dev/blood-work/curl-work`, and at the end the report `/Users/steve/dev/blood-work/handoff/reports/blood-curl.md`. Everything else on this computer is read-only.
-- Commit locally on the branch `build`. No push, no GitHub repository, no release, no ssh, no real accounts, no other model or agent service.
-- Delete with `trash`, never `rm`. Stop only processes that you started, by their id.
-- Put `bash /Users/steve/dev/blood-work/heavy.sh` in front of every command that keeps more than one core busy for more than a few seconds. Other agents share this Mac.
-- Test first, and see each test fail. Never weaken a test or a check to make something pass.
