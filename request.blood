@@ -1,0 +1,158 @@
+namespace curl
+
+/// Checks `req` as `http.ClientFetch` does, refusing the same requests with the same errors, and reads its URL.
+priv fn request_check(req: http.ClientRequest, config: Config) -> http.Url fails { Failure } {
+    let u = try { http.parse_url(req.url)? } catch { http.BadUrl { url } => fail bad_url(url) }
+    if u.scheme is .Http && !config.allow_http { fail .Request(.Insecure) }
+    // curl reads `127.1` and `0x7f000001` as addresses. This refuses every spelling that is neither a name nor a canonical address.
+    if (try http.parse_upstream_target("${u.host}:${u.port}")) is .Err { fail bad_url(http.url_text(u)) }
+    // Which headers a request may carry depends on their names and on what `Connection` says, so no other value is copied.
+    let lines = ""
+    for h in req.headers.entries() {
+        lines.push(h.name)
+        lines.push(": ")
+        if h.name.eq_ignore_ascii_case("Connection") { lines.push(std.text.from_utf8_lossy(h.value.view_of())) }
+        lines.push("\r\n")
+    }
+    try {
+        let _ = http.format_request_head(req.method, u, "*/*", lines, req.body.len(), true)?
+    } catch {
+        http.BadUrl { url } => fail bad_url(url)
+    }
+    // A name can lead to a private address too, which shows when it is dialled.
+    let host = unbracket(u.host)
+    if !config.allow_private_ips && is_private(host) { fail private_refusal(host, u.host) }
+    u
+}
+
+priv fn bad_url(url: str) -> Failure { .Request(.InvalidUrl { detail: "bad url: $url" }) }
+
+/// A transfer that will send `req`, which passed [[request_check]] with the URL `u`, and has until `connect` to get a connection.
+priv fn request_transfer(req: http.ClientRequest, u: http.Url, config: Config, connect: Option<Limit>) -> Transfer needs { Native } fails { Failure } {
+    let t = transfer_open()?
+    errdefer transfer_close(move t)
+    // The text is rebuilt from what was checked, so that curl cannot read a different host out of it.
+    transfer_text(mut t, c"URL", http.url_text(u))?
+    transfer_number(mut t, c"PATH_AS_IS", 1)?
+    // CURLPROTO_HTTP | CURLPROTO_HTTPS
+    transfer_number(mut t, c"PROTOCOLS", 3)?
+    transfer_number(mut t, c"FOLLOWLOCATION", 0)?
+    request_route(mut t, u, config)?
+    transfer_number(mut t, c"CONNECTTIMEOUT_MS", connect_ms(connect, std.sync.wait_clock_ns()))?
+    request_repeats(mut t, req.method, u.scheme is .Https || proxy_for(config.proxy, u) is .Some(_))
+    let alone = request_closes(req)
+    if alone {
+        transfer_number(mut t, c"FRESH_CONNECT", 1)?
+        transfer_number(mut t, c"FORBID_REUSE", 1)?
+    }
+    request_version(mut t, config.http_version)?
+    request_tls(mut t, SERVER_TLS, config, alone)?
+    request_identity(mut t, config)?
+    request_method(mut t, req)?
+    request_headers(mut t, req, config.user_agent)?
+    t
+}
+
+/// Whether `req` asks for a connection of its own, with `Connection: close`.
+priv fn request_closes(req: http.ClientRequest) -> bool {
+    req.headers.entries().any { h => h.name.eq_ignore_ascii_case("Connection") && std.text.from_utf8_lossy(h.value.view_of()).split(",").any({ word => word.trim().eq_ignore_ascii_case("close") }) }
+}
+
+/// Leaves it to [[flight_failure]] whether the request is sent again when an old connection fails it. `tls` is whether there can be TLS on the way, to the server or to a proxy.
+priv fn request_repeats(mut t: Transfer, method: http.Method, tls: bool) needs { Native } {
+    // CURL_RTSPREQ_RECEIVE. curl sends a request again by itself when a connection that it used before closes without an answer, unless this is set, with any protocol. It goes on repeating what a server refused to look at.
+    let _ = Native.transfer_set_number(t.raw, c"RTSP_REQUEST", 11)
+    // For a libcurl that does not take the hint, and for servers that demand HTTP/1.1 only after they have the request.
+    if !method.is_idempotent() { Native.transfer_send_once(t.raw, tls) }
+}
+
+/// Sets whom to connect to, and what to call the target there.
+priv fn request_route(mut t: Transfer, u: http.Url, config: Config) needs { Native } fails { Failure } {
+    let proxy: Vec<u8> = []
+    defer std.crypto.Wipe.wipe_in_place(mut proxy)
+    // Newer releases of libcurl drop a `?` with nothing behind it from the URL.
+    let target = u.target.clone()
+    // The proxy's host and port. Port 0 is nobody's.
+    let own = ("", 0u16)
+    if proxy_for(config.proxy, u) is .Some(text) {
+        let route = route_parse(text)?
+        proxy = route_url(route, u.host)
+        own = route_own(route)
+        if u.scheme is .Http && route_takes_requests(route) { target = http.url_text(u) }
+        request_tls(mut t, PROXY_TLS, config, false)?
+        // CURLHEADER_SEPARATE: the request's headers are not for the proxy to see.
+        transfer_number(mut t, c"HEADEROPT", 1)?
+        transfer_number(mut t, c"SUPPRESS_CONNECT_HEADERS", 1)?
+        // CURLAUTH_BASIC. libcurl would offer the user's Kerberos ticket as well.
+        transfer_number(mut t, c"SOCKS5_AUTH", 1)?
+    }
+    if !config.allow_private_ips { Native.transfer_public_only(t.raw, own.0, own.1) }
+    // Unless these two are set, curl looks for a proxy in the environment.
+    transfer_text(mut t, c"PROXY", proxy)?
+    transfer_text(mut t, c"NOPROXY", "")?
+    transfer_text(mut t, c"REQUEST_TARGET", target)?
+}
+
+/// The limit that curl is told. It divides the time between a name's addresses, so without one a dead first address would keep it from trying the second. Ours comes a second earlier, so that it is ours that ends the request.
+priv fn connect_ms(connect: Option<Limit>, now_ns: u64) -> i64 {
+    let most: u64 = 2_147_483_647
+    if connect is .Some(l) { std.num.min(l.at_ns.saturating_sub(now_ns) / 1_000_000 + 1000, most).to_i64() } else { most.to_i64() }
+}
+
+priv fn request_version(mut t: Transfer, version: HttpVersion) needs { Native } fails { Failure } {
+    if version is .Http1 {
+        // CURL_HTTP_VERSION_1_1
+        return transfer_number(mut t, c"HTTP_VERSION", 2)?
+    }
+    // CURL_HTTP_VERSION_2TLS. A libcurl without HTTP/2 refuses it and stays with HTTP/1.1.
+    let _ = Native.transfer_set_number(t.raw, c"HTTP_VERSION", 4)
+}
+
+/// Whether `req` to `u` could go out on a connection with others.
+priv fn request_shares(req: http.ClientRequest, u: http.Url, config: Config) -> bool { config.http_version is .Auto && u.scheme is .Https && !request_closes(req) }
+
+priv fn request_method(mut t: Transfer, req: http.ClientRequest) needs { Native } fails { Failure } {
+    let sends_body = !req.body.is_empty() || req.method is .Post | .Put | .Patch
+    if req.method is .Head && !sends_body { return transfer_number(mut t, c"NOBODY", 1)? }
+    if sends_body {
+        match req.body {
+            .Empty => transfer_upload(mut t, [])?
+            .Bytes { data } => transfer_upload(mut t, data)?
+            .Text { data } | .Json { data } => transfer_upload(mut t, data)?
+        }
+    }
+    transfer_text(mut t, c"CUSTOMREQUEST", http.method_name(req.method))?
+}
+
+priv fn request_headers(mut t: Transfer, req: http.ClientRequest, user_agent: str) needs { Native } fails { Failure } {
+    // curl goes by the first `Expect` in the list, and this one is not sent. Without it, curl would ask first when a body is large. When the caller asks, it would wait, and send the request again after a 417.
+    transfer_header(mut t, b"Expect:")?
+    for h in req.headers.entries() { request_header(mut t, h.name, h.value)? }
+    if !req.headers.contains("User-Agent") && !user_agent.is_empty() {
+        // The caller's headers were checked when they were made. This one was not.
+        let own = http.ClientHeaders.new()
+        try { own.set("User-Agent", user_agent)? } catch { err => fail .Request(.InvalidHeader { err }) }
+        request_header(mut t, "User-Agent", std.bytes.of_str(user_agent))?
+    }
+    if !req.headers.contains("Content-Type") {
+        match req.body.default_content_type() {
+            .Some(kind) => request_header(mut t, "Content-Type", std.bytes.of_str(kind))?
+            // Keeps curl from calling every body a form.
+            .None => transfer_header(mut t, b"Content-Type:")?
+        }
+    }
+}
+
+priv fn request_header(mut t: Transfer, name: str, value: [u8]) needs { Native } fails { Failure } {
+    let line: Vec<u8> = []
+    defer std.crypto.Wipe.wipe_in_place(mut line)
+    line.push_bytes(name)
+    if trim(value).is_empty() {
+        line.push_bytes(b";")
+    } else {
+        line.push_bytes(b": ")
+        // The value comes last. When a `Vec` grows, its old content stays behind in freed memory.
+        line.push_bytes(value)
+    }
+    transfer_header(mut t, line)?
+}

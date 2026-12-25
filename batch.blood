@@ -1,0 +1,270 @@
+/// `http.Client.execute_all`: many requests on one engine.
+namespace curl
+
+/// The engine of a batch and what is under way on it.
+priv linear struct Batch {
+    engine: Engine
+    live: Vec<Member>
+    /// How many requests may be under way at a time.
+    most: u64
+    /// Body bytes that count against the batch's ceiling, those of incomplete answers included.
+    held: u64
+    started_ns: u64
+    /// What is known of each server that can take several requests on one connection, by [[Queued]]'s `server`.
+    servers: Vec<Server>
+}
+
+/// What is known of a server. The first request to it goes ahead of the others, because its connection shows whether they can use the same one.
+@derive(Copy)
+priv struct Server {
+    /// How long they wait for that at most: a quarter of the shortest time that one of them has to connect, but no more than a second.
+    head_start_ms: u64 = 1000
+    /// How many may go ahead, one after the other, before one has a connection.
+    leads: u64 = 2
+    /// Until when the others wait, or 0.
+    until_ns: u64 = 0
+    /// Whether the last connection carries many requests at a time.
+    shares: bool = false
+}
+
+/// One request of a batch while it is under way.
+priv linear struct Member {
+    /// Its place in the batch.
+    at: u64
+    server: Option<u64>
+    flight: Flight
+    /// Whether `headers` have come.
+    headed: bool
+    headers: http.ClientHeaders
+    body: Vec<u8>
+}
+
+/// A request that waits for its turn.
+priv struct Queued {
+    /// Its place in the batch.
+    at: u64
+    target: http.Url
+    /// Where its server is in the batch's `servers`. `.None` if it cannot share a connection.
+    server: Option<u64>
+    /// How many requests to the same server come before it.
+    turn: u64
+    started: bool
+}
+
+/// Answers `reqs` in order.
+priv fn client_batch(config: Config, reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { Native, std.sys.Poll } {
+    if reqs.is_empty() { return [] }
+    let b = match try batch_open(max_in_flight) {
+        .Ok(b) => move b
+        .Err(f) => return [Result.Err(failure_error(f.clone(), r.method, r.url)) for r in reqs]
+    }
+    defer batch_close(move b)
+    batch_run(mut b, config, reqs)
+}
+
+/// `max_in_flight` is what the caller of `execute_all` asked for.
+priv fn batch_open(max_in_flight: u64) -> Batch needs { Native, std.sys.Poll } fails { Failure } {
+    // In a cancelled scope no request is even looked at, as with a single one.
+    limit_check(.None)?
+    let most = if max_in_flight == 0 { http.CLIENT_DEFAULT_BATCH_MAX_IN_FLIGHT } else { max_in_flight }
+    let engine = engine_open()?
+    errdefer engine_close(move engine)
+    engine_host_limit(mut engine, http.CLIENT_DEFAULT_BATCH_CONNS_PER_HOST)?
+    Batch { engine, live: Vec.new_linear(), most, held: 0, started_ns: std.sync.wait_clock_ns(), servers: [] }
+}
+
+priv fn batch_close(move b: Batch) needs { Native, std.sys.Poll } {
+    let Batch { engine, live, .. } = move b
+    live.drain_with { move m => member_close(move m) }
+    engine_close(move engine)
+}
+
+priv fn batch_run(mut b: Batch, config: Config, reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { Native, std.sys.Poll } {
+    let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None for _ in reqs]
+    // What stops the batch as a whole is the answer to every request that has none by then.
+    let why: Failure = if (try batch_drive(mut b, config, reqs, mut out)) is .Err(f) { f } else { .Request(.Cancelled) }
+    let answers: Vec<Result<http.ClientResponse, http.ClientError>> = Vec.with_capacity(reqs.len())
+    for a in move out {
+        let req = reqs[answers.len()]
+        answers.push(match move a {
+            .Some(answer) => move answer
+            .None => .Err(failure_error(why.clone(), req.method, req.url))
+        })
+    }
+    answers
+}
+
+/// Fills in `out`.
+priv fn batch_drive(mut b: Batch, config: Config, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) needs { Native, std.sys.Poll } fails { Failure } {
+    let queue = batch_queue(config, reqs, mut out)
+    b.servers = batch_servers(queue, reqs)
+    let next: u64 = 0
+    loop {
+        for i in next..queue.len() {
+            if b.live.len() >= b.most { break }
+            if queue[i].started || queue[i].server is .Some(s) && b.servers[s].until_ns != 0 { continue }
+            queue[i].started = true
+            let q = queue[i]
+            if (try batch_start(mut b, q.at, reqs[q.at], q.target, config, false, q.server)) is .Err(f) { out[q.at] = failed(reqs[q.at], move f) }
+        }
+        while next < queue.len() && queue[next].started { next += 1 }
+        if b.live.len() == 0 { break }
+        engine_turn(mut b.engine)?
+        if !batch_collect(mut b, config, reqs, mut out) { engine_sleep(mut b.engine, batch_limit(b))? }
+    }
+}
+
+/// The requests to send, in the order to start them: the first to each server, then the second to each, and so on, so that a server with many does not hold up the others. A request that must not go out gets its answer here.
+priv fn batch_queue(config: Config, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) -> Vec<Queued> {
+    let queue: Vec<Queued> = []
+    for i in 0..reqs.len() {
+        match try request_check(reqs[i], config) {
+            .Ok(target) => queue.push(Queued { at: i, target, server: .None, turn: 0, started: false })
+            .Err(f) => out[i] = failed(reqs[i], move f)
+        }
+    }
+    queue.sort_by_key { q => http.origin(q.target) }
+    let first: u64 = 0
+    for i in 0..queue.len() {
+        if http.origin(queue[i].target) != http.origin(queue[first].target) { first = i }
+        queue[i].turn = i - first
+        if request_shares(reqs[queue[i].at], queue[i].target, config) { queue[i].server = .Some(first) }
+    }
+    queue.sort_by_key { q => q.turn * reqs.len() + q.at }
+    queue
+}
+
+/// A server for each place in `queue`, of which the first request to each server uses its own.
+priv fn batch_servers(queue: Vec<Queued>, reqs: [http.ClientRequest]) -> Vec<Server> {
+    let servers = [Server {} for _ in queue]
+    for q in queue {
+        let connect = reqs[q.at].timeout.connect_ms
+        if q.server is .Some(s) && connect > 0 { servers[s].head_start_ms = std.num.min(servers[s].head_start_ms, connect / 4) }
+    }
+    servers
+}
+
+/// Sends `req`, on a new connection if `fresh`. The time to connect and the total count from the start of the batch.
+priv fn batch_start(mut b: Batch, at: u64, req: http.ClientRequest, target: http.Url, config: Config, fresh: bool, server: Option<u64> = .None) needs { Native } fails { Failure } {
+    let connect = limit_after(b.started_ns, req.timeout.connect_ms, .Connect)
+    let total = limit_after(b.started_ns, req.timeout.total_ms, .Total)
+    limit_check(limit_first(connect, total))?
+    let flight = flight_new(req, target, config, connect, total)?
+    errdefer flight_close(move flight)
+    if fresh { transfer_number(mut flight.transfer, c"FRESH_CONNECT", 1)? }
+    // Requests that find the connection full share the next one. With a server that turns out to speak HTTP/1.1, libcurl 8.18 would have them all wait for the whole answer to the first.
+    if server is .Some(s) && b.servers[s].shares { transfer_number(mut flight.transfer, c"PIPEWAIT", 1)? }
+    transfer_start(mut flight.transfer, mut b.engine)?
+    b.live.push_linear(Member { at, server, flight, headed: false, headers: http.ClientHeaders.new(), body: [] })
+    if server is .Some(s) && b.servers[s].leads > 0 {
+        b.servers[s].leads -= 1
+        b.servers[s].until_ns = std.sync.wait_clock_ns() + b.servers[s].head_start_ms * 1_000_000
+    }
+}
+
+/// Takes in whatever has arrived. Whether that lets another request start.
+priv fn batch_collect(mut b: Batch, config: Config, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) -> bool needs { Native } {
+    let changed = false
+    let i: u64 = 0
+    while i < b.live.len() {
+        let req = reqs[b.live[i].at]
+        let connecting = b.live[i].flight.connecting
+        let step = try member_step(mut b.live[i], req, config, mut b.held, b.engine.turned_ns)
+        if connecting && b.live[i].server is .Some(s) && server_learns(mut b.servers[s], b.live[i].flight, step is .Ok(false)) { changed = true }
+        if step is .Ok(false) {
+            i += 1
+            continue
+        }
+        changed = true
+        let .Some(m) = b.live.try_remove(i) else { break }
+        let at = m.at
+        match move step {
+            .Ok(_) => out[at] = .Some(.Ok(member_answer(move m, req)))
+            .Err(f) => {
+                b.held -= m.body.len()
+                if f is .Stale {
+                    let target = m.flight.target.clone()
+                    member_close(move m)
+                    // It cannot come back stale, since only a connection that was used before can be.
+                    if (try batch_start(mut b, at, req, target, config, true)) is .Err(e) { out[at] = failed(req, move e) }
+                } else {
+                    // The caller has not seen the head.
+                    out[at] = .Some(.Err(failure_error(move f, req.method, req.url, m.flight.status, m.headers)))
+                    member_close(move m)
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Takes in what has become of `f`, which was still being connected and may `go_on`. Whether that lets others start.
+priv fn server_learns(mut s: Server, f: Flight, goes_on: bool) -> bool needs { Native } {
+    let waited = s.until_ns != 0
+    if !f.connecting { s.shares = transfer_look(f.transfer).shares != 0 }
+    if !f.connecting || waited && std.sync.wait_clock_ns() >= s.until_ns { s.leads = 0 }
+    if s.leads == 0 || !goes_on { s.until_ns = 0 }
+    waited && s.until_ns == 0
+}
+
+/// When there is something to do at the latest.
+priv fn batch_limit(b: Batch) -> Option<Limit> {
+    let first: Option<Limit> = .None
+    for m in b.live {
+        first = limit_first(first, m.flight.limit)
+        if m.server is .Some(s) && b.servers[s].until_ns != 0 { first = limit_first(first, .Some(Limit { at_ns: b.servers[s].until_ns, phase: .Connect })) }
+    }
+    first
+}
+
+/// Takes in what has arrived for `m`. Whether its answer is complete. One whose limit runs out during a turn gets another, since a single server can hold up all of them that long.
+priv fn member_step(mut m: Member, req: http.ClientRequest, config: Config, mut held: u64, turned_ns: u64) -> bool needs { Native } fails { Failure } {
+    if !m.headed {
+        let found = flight_head(mut m.flight, config)?
+        if move found is .Some(head) {
+            let Head { headers, .. } = move head
+            m.headed = true
+            m.headers = move headers
+        }
+    }
+    while m.headed {
+        let others = held - m.body.len()
+        let found = flight_body(mut m.flight, http.client_batch_next_read(http.client_batch_budget(req, m.body.len(), others)))?
+        let .Some(chunk) = move found else { break }
+        let http.ClientBodyChunk { data, done } = move chunk
+        defer std.crypto.Wipe.wipe_in_place(mut data)
+        body_reserve(mut m.body, data.len())
+        try { http.client_batch_append(req, m.flight.status, m.headers, others, mut m.body, data)? } catch { error => fail .Whole { error } }
+        held += data.len()
+        if done { return true }
+        flight_idle(mut m.flight)
+    }
+    limit_check(m.flight.limit, turned_ns)?
+    false
+}
+
+priv fn member_answer(move m: Member, req: http.ClientRequest) -> http.ClientResponse needs { Native } {
+    let Member { flight, headers, body, .. } = move m
+    let status = flight.status
+    flight_close(move flight)
+    http.ClientResponse { status, headers: move headers, body: move body, method: req.method, url: req.url.clone() }
+}
+
+/// Drops what there is of an answer.
+priv fn member_close(move m: Member) needs { Native } {
+    let Member { flight, headers, body, .. } = move m
+    flight_close(move flight)
+    headers_wipe(mut headers)
+    std.crypto.Wipe.wipe_in_place(mut body)
+}
+
+priv fn failed(req: http.ClientRequest, move f: Failure) -> Option<Result<http.ClientResponse, http.ClientError>> { .Some(.Err(failure_error(move f, req.method, req.url))) }
+
+/// Makes room for `n` more bytes. A `Vec` that grows by itself leaves its old content behind in freed memory.
+priv fn body_reserve(mut body: Vec<u8>, n: u64) {
+    if body.cap() - body.len() >= n { return }
+    let larger: Vec<u8> = Vec.with_capacity(body.len() + std.num.max(n, body.len()))
+    larger.push_bytes(body)
+    std.crypto.Wipe.wipe_in_place(mut body)
+    body = move larger
+}

@@ -1,0 +1,273 @@
+/* While bytes keep coming, curl goes on with the refusal of a proxy or the frames of HTTP/2, and a TLS library with a handshake, without a look at the time. A server that sends faster than they read keeps the call for itself, and with it every other transfer of the engine. So one thread for the whole process looks at the calls that take long, and shuts down the connection that is to blame. Most of what TLS can be flooded with is counted in transfer.c instead. */
+#include "shim.h"
+
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
+#define TICK_NS 25000000
+/* What a connection may send before it can carry a request, however long that takes. Certificates fit in easily, and so does the head of a proxy's answer, which curl reads byte by byte and ends after 300 KB. */
+#define SETUP_MAX (512 * 1024)
+/* How long a call may keep a processor busy if less than one byte in so many that it reads is handed on. The smallest frame of HTTP/2 in a record of its own has one in 32. */
+#define SILENT_NS INT64_C(2000000000)
+#define SILENT_SHARE 100
+/* Releases 8.1 to 8.6 read a connection with HTTP/2 until they have all of the answer that they are after, or 10 MB of it, and keep as much of each other one meanwhile. For a hundred of these a fast processor can need almost two seconds, and a slow one ten times as long. */
+#define SILENT_HOARD_NS INT64_C(20000000000)
+
+/* For what follows and for the parts of an engine that shim.h says so about. Whoever holds it takes no other lock and calls nothing of curl's. */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake;
+static bc_engine *engines;
+static pthread_t thread;
+static bool running, asleep;
+
+/* How much curl has read from a socket: what has come, less what still waits. Behind a lost packet macOS counts data as come that nobody can read yet. 0 if the system does not tell, as in gVisor. */
+static uint64_t bytes_read(curl_socket_t fd) {
+    uint64_t came = 0;
+    int waiting = 0;
+#ifdef __APPLE__
+    struct tcp_connection_info info;
+    socklen_t size = sizeof info;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) == 0) came = info.tcpi_rxbytes;
+#else
+    /* The last one is tcpi_bytes_received, which not every C library has in its headers. */
+    uint64_t info[17] = {0};
+    socklen_t size = sizeof info;
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, info, &size) == 0) came = info[16];
+#endif
+    /* Asked second, so that what arrives in between makes the result smaller. */
+    if (ioctl(fd, FIONREAD, &waiting)) return 0;
+    return came > (uint64_t)waiting ? came - (uint64_t)waiting : 0;
+}
+
+/* How long `thread` has had a processor, or 0 if the system does not tell. Time that passes while it waits for one says nothing about what curl is doing. */
+static int64_t cpu_ns(pthread_t thread) {
+#ifdef __APPLE__
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(pthread_mach_thread_np(thread), THREAD_BASIC_INFO, (thread_info_t)&info, &size)) return 0;
+    return (info.user_time.seconds + info.system_time.seconds) * INT64_C(1000000000) + (info.user_time.microseconds + info.system_time.microseconds) * INT64_C(1000);
+#else
+    clockid_t clock;
+    return pthread_getcpuclockid(thread, &clock) ? 0 : bc_clock_ns(clock);
+#endif
+}
+
+/* Whether `t` is on that connection, or is making it. */
+static bool carries(const bc_socket *s, const bc_transfer *t) { return s->up ? !strcmp(s->ends, t->ends) : s->opener == t; }
+
+/* Unlike a close, this can be done from another thread. curl finds the connection ended. */
+static void cut_off(bc_socket *s) {
+    static char rest[65536];
+    s->cut = true;
+    shutdown(s->fd, SHUT_RDWR);
+    /* On Linux curl would still get everything that has come before, which can be 6 MB. */
+    while (recv(s->fd, rest, sizeof rest, MSG_DONTWAIT) > 0) {}
+}
+
+/* Cuts off what keeps `e` busy. Whether it is in a call at all. */
+static bool look(bc_engine *e) {
+    if (e->calls % 2 == 0) return false;
+    uint64_t heard = e->heard, most = 0;
+    int64_t cpu = cpu_ns(e->caller);
+    uint32_t version = blood_curl_version_number();
+    int64_t enough = version >= 0x080100 && version < 0x080700 ? SILENT_HOARD_NS : SILENT_NS;
+    bool begins = e->seen_call != e->calls, due = !begins && cpu - e->seen_cpu > enough;
+    bc_socket *loudest = NULL;
+    for (size_t i = 0; i < e->socket_count; i++) {
+        bc_socket *s = &e->sockets[i];
+        if (s->cut) continue;
+        uint64_t read = bytes_read(s->fd);
+        if (!s->up && read > SETUP_MAX) cut_off(s);
+        if (read > s->read + most) {
+            most = read - s->read;
+            loudest = s;
+        }
+        if (begins || due) s->read = read;
+    }
+    if (due && most > SETUP_MAX && (heard - e->seen_heard) * SILENT_SHARE < most) cut_off(loudest);
+    if (begins || due) {
+        e->seen_call = e->calls;
+        e->seen_heard = heard;
+        e->seen_cpu = cpu;
+    }
+    return true;
+}
+
+/* Waits for `wake`, but not for long. */
+static void tick(void) {
+#ifdef __APPLE__
+    pthread_cond_timedwait_relative_np(&wake, &lock, &(struct timespec){.tv_nsec = TICK_NS});
+#else
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_nsec += TICK_NS;
+    if (end.tv_nsec >= 1000000000) {
+        end.tv_nsec -= 1000000000;
+        end.tv_sec++;
+    }
+    pthread_cond_timedwait(&wake, &lock, &end);
+#endif
+}
+
+static void *watch(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&lock);
+    for (;;) {
+        bool busy = false;
+        for (bc_engine *e = engines; e; e = e->next) busy = look(e) || busy;
+        /* Whoever makes the next call wakes it, which is no more than once in a tick. */
+        asleep = !busy;
+        while (asleep) pthread_cond_wait(&wake, &lock);
+        tick();
+    }
+}
+
+static void before_fork(void) { pthread_mutex_lock(&lock); }
+
+static void after_fork(void) { pthread_mutex_unlock(&lock); }
+
+/* Only the thread that forked goes on in the child, and that one was not in a call. Its next transfer starts a thread again. A child that comes about while another thread is starting curl cannot use it. A fork that waited for the end of that would hang on macOS, whose curl registers handlers of its own then. */
+static void after_fork_in_child(void) {
+    running = asleep = false;
+    for (bc_engine *e = engines; e; e = e->next) e->calls += e->calls % 2;
+    after_fork();
+}
+
+/* Before anybody can hold the lock. */
+__attribute__((constructor)) static void mind_forks(void) { pthread_atfork(before_fork, after_fork, after_fork_in_child); }
+
+bool bc_thread_start(pthread_t *out, void *(*run)(void *), void *user) {
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    int rc = pthread_create(out, NULL, run, user);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return rc == 0 && pthread_detach(*out) == 0;
+}
+
+bool bc_watch_start(void) {
+    pthread_mutex_lock(&lock);
+    if (!running) {
+        pthread_condattr_t how;
+        pthread_condattr_init(&how);
+#ifndef __APPLE__
+        pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
+#endif
+        pthread_cond_init(&wake, &how);
+        pthread_condattr_destroy(&how);
+        running = bc_thread_start(&thread, watch, NULL);
+    }
+    bool now = running;
+    pthread_mutex_unlock(&lock);
+    return now;
+}
+
+void bc_watch_add(bc_engine *e) {
+    pthread_mutex_lock(&lock);
+    e->next = engines;
+    engines = e;
+    pthread_mutex_unlock(&lock);
+}
+
+void bc_watch_remove(bc_engine *e) {
+    pthread_mutex_lock(&lock);
+    bc_engine **at = &engines;
+    while (*at != e) at = &(*at)->next;
+    *at = e->next;
+    pthread_mutex_unlock(&lock);
+}
+
+void bc_watch_enter(bc_engine *e) {
+    pthread_mutex_lock(&lock);
+    e->calls = (e->calls + 1) | 1;
+    e->caller = pthread_self();
+    bool sleeper = asleep;
+    asleep = false;
+    pthread_mutex_unlock(&lock);
+    if (sleeper) pthread_cond_signal(&wake);
+}
+
+void bc_watch_leave(bc_engine *e) {
+    pthread_mutex_lock(&lock);
+    e->calls++;
+    pthread_mutex_unlock(&lock);
+}
+
+bool bc_socket_opened(bc_engine *e, curl_socket_t fd, bc_transfer *opener) {
+    pthread_mutex_lock(&lock);
+    bool room = e->socket_count < e->socket_room;
+    if (!room) {
+        size_t n = e->socket_room > 0 ? 2 * e->socket_room : 1;
+        bc_socket *more = realloc(e->sockets, n * sizeof *more);
+        if (more) {
+            e->sockets = more;
+            e->socket_room = n;
+            room = true;
+        }
+    }
+    if (room) e->sockets[e->socket_count++] = (bc_socket){.fd = fd, .opener = opener};
+    pthread_mutex_unlock(&lock);
+    return room;
+}
+
+void bc_socket_up(bc_engine *e, const bc_transfer *t, int port) {
+    pthread_mutex_lock(&lock);
+    for (size_t i = e->socket_count; i-- > 0;) {
+        bc_socket *s = &e->sockets[i];
+        /* An earlier connection with the same ends that was cut off. */
+        if (s->up && s->fd < 0 && carries(s, t)) *s = e->sockets[--e->socket_count];
+        if (s->up) continue;
+        /* If the transfer that opened the connection has been given up, the port tells whether it is this one. While that is there, the port says too little, since a connection to another server can have the same. It is in the same place for both kinds of address. */
+        struct sockaddr_in6 here = {0};
+        socklen_t size = sizeof here;
+        getsockname(s->fd, (struct sockaddr *)&here, &size);
+        if (s->opener ? s->opener != t : ntohs(here.sin6_port) != port) continue;
+        s->opener = NULL;
+        /* What was cut off when the transfer tried another address does not matter any more. */
+        if (s->fd < 0) continue;
+        s->up = true;
+        memcpy(s->ends, t->ends, sizeof s->ends);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+int bc_socket_close(void *user, curl_socket_t fd) {
+    bc_engine *e = user;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < e->socket_count; i++) {
+        bc_socket *s = &e->sockets[i];
+        if (s->fd != fd) continue;
+        /* One that was cut off stays, for the transfers that are yet to hear of it. */
+        if (s->cut) s->fd = -1;
+        else *s = e->sockets[--e->socket_count];
+        break;
+    }
+    pthread_mutex_unlock(&lock);
+    /* Only now can its number stand for something else. */
+    return close(fd);
+}
+
+void bc_socket_cut(bc_engine *e, const bc_transfer *t) {
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < e->socket_count; i++)
+        if (!e->sockets[i].cut && carries(&e->sockets[i], t)) cut_off(&e->sockets[i]);
+    pthread_mutex_unlock(&lock);
+}
+
+bool bc_socket_was_cut(bc_engine *e, const bc_transfer *t) {
+    bool cut = false;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < e->socket_count && !cut; i++) cut = e->sockets[i].cut && carries(&e->sockets[i], t);
+    pthread_mutex_unlock(&lock);
+    return cut;
+}

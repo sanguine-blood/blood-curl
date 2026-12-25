@@ -1,0 +1,248 @@
+/// When a request gives up: its four limits, and the scope it runs in.
+namespace curl
+
+/// No limit at all.
+priv const OFF: http.ClientTimeout = http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: 0 }
+
+priv fn ms_since(from_ns: u64) -> u64 { (std.sync.wait_clock_ns() - from_ns) / 1_000_000 }
+
+/// Whether `run` comes out right against a server that plays `script`, 200 to 350 ms after `began`, where 200 is the limit under test. `began` is the start of `run`, which moves it if the limit counts from later on. A run that takes longer is repeated, up to ten times, because a busy machine can delay anything, and after longer and longer pauses, because it can do so for seconds and is hardest on a program that has just been busy itself. Any other run decides, since the machine is no excuse for a wrong answer that is on time. Only a limit on the total can end a slow run in time and still too early, before it gets to what it is there for, so `total` says whether that is the one under test.
+priv fn on_time(script: Vec<Act>, total: bool = false, run: (Loopback, mut u64) -> Result<bool, http.ClientError>) -> bool needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    for i in 0i64..10 {
+        std.tasks.sleep(std.time.millis(300 * i)) ?? ()
+        let (right, took) = with_loopback([script.clone()]) { lb =>
+            let began = std.sync.wait_clock_ns()
+            let right = run(lb, mut began)
+            (right, ms_since(began))
+        }?
+        if took < 200 { return false }
+        if took < 350 && !(total && right is .Err(.Request { kind: .Timeout { phase: .Total }, .. })) { return right is .Ok(true) }
+    }
+    false
+}
+
+/// Why opening `url` failed, if it did.
+priv fn open_error(url: str, timeout: http.ClientTimeout) -> Option<http.RequestError> needs { http.Client } {
+    match try http.Client.open(http.ClientRequest.get(url).with_timeout(timeout)) {
+        .Ok(r) => {
+            http.OpenedResponse.close_quiet(move r)
+            .None
+        }
+        .Err(.Request { kind, .. }) => .Some(kind.clone())
+        .Err(.Response { .. }) => .None
+    }
+}
+
+/// Why reading on failed, if it did.
+priv fn read_error(mut handle: http.BodyHandle) -> Option<http.RequestError> needs { http.Client } {
+    if (try http.Client.read_body(mut handle, 100)) is .Err(.Request { kind, .. }) { .Some(kind.clone()) } else { .None }
+}
+
+test "each phase ends on its own limit and says which" {
+    provide { Machine, ClientWith(local()) } {
+        let cases: Vec<(str, http.ClientTimeout, http.TimeoutPhase)> = [
+            // This server never answers a TLS greeting.
+            ("https", .{ connect_ms: 200, ..OFF }, .Connect),
+            ("https", .{ connect_ms: 200, headers_ms: 100, idle_ms: 100, total_ms: 5000 }, .Connect),
+            ("https", .{ connect_ms: 5000, headers_ms: 100, idle_ms: 100, total_ms: 200 }, .Total),
+            ("http", .{ headers_ms: 200, ..OFF }, .Header),
+            ("http", .{ connect_ms: 5000, headers_ms: 200, idle_ms: 100, total_ms: 5000 }, .Header),
+            ("http", .{ total_ms: 200, ..OFF }, .Total),
+        ]
+        for (scheme, timeout, phase) in cases {
+            let right = on_time([.Drain]) { lb, _ => .Ok(open_error("$scheme://127.0.0.1:${lb.port}/", timeout) == .Some(.Timeout { phase })) }?
+            std.test.assert_eq("$scheme $phase", right, true)
+        }
+    }
+}
+
+/// Whether the body at `url` begins with "ab" and the reads after that end in `phase`'s timeout, the second at once. The limit on idle time has a new beginning in `began`.
+priv fn stalls(url: str, timeout: http.ClientTimeout, phase: http.TimeoutPhase, mut began: u64) -> bool needs { http.Client } fails { http.ClientError } {
+    let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get(url).with_timeout(timeout))?)
+    defer http.Client.close_body_quiet(move handle)
+    let begins = http.Client.read_body(mut handle, 100)?.data == b"ab"
+    if phase is .Idle { began = std.sync.wait_clock_ns() }
+    begins && read_error(mut handle) == .Some(.Timeout { phase }) && read_error(mut handle) == .Some(.Timeout { phase })
+}
+
+test "a body that stalls ends on the idle limit or on the total, and stays failed" {
+    provide { Machine, ClientWith(local()) } {
+        let cases: Vec<(http.ClientTimeout, http.TimeoutPhase)> = [
+            (.{ idle_ms: 200, ..OFF }, .Idle),
+            (.{ connect_ms: 5000, headers_ms: 5000, idle_ms: 200, total_ms: 5000 }, .Idle),
+            (.{ total_ms: 200, ..OFF }, .Total),
+        ]
+        for (timeout, phase) in cases {
+            let right = on_time([.Take, send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab"), .Drain], phase is .Total) { lb, mut began => try stalls(lb.url("/"), timeout, phase, mut began) }?
+            std.test.assert_eq("$phase", right, true)
+        }
+    }
+}
+
+test "a limit covers its own phase and no other" {
+    provide { Machine, ClientWith(local()) } {
+        // The head takes longer than connecting may, and the whole body longer than any gap in it may.
+        let slow: Vec<Act> = [.Take, .Rest(1100), send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"), .Rest(500), send("a"), .Rest(500), send("b"), .Rest(500), send("c"), .Drain]
+        with_loopback([slow]) { lb =>
+            let timeout = http.ClientTimeout { connect_ms: 1000, headers_ms: 5000, idle_ms: 1300, total_ms: 0 }
+            assert http.Client.execute(http.ClientRequest.get(lb.url("/")).with_timeout(timeout))?.body == b"abc"
+        }?
+    }
+}
+
+/// Whether reading the body at `url` goes on until `phase`'s timeout ends it. The limit on idle time begins with each read, which goes to `began`.
+priv fn outlasts(url: str, timeout: http.ClientTimeout, phase: http.TimeoutPhase, mut began: u64) -> bool needs { http.Client } fails { http.ClientError } {
+    let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get(url).with_timeout(timeout))?)
+    defer http.Client.close_body_quiet(move handle)
+    let end: Option<http.RequestError> = .None
+    while end is .None {
+        if phase is .Idle { began = std.sync.wait_clock_ns() }
+        end = read_error(mut handle)
+    }
+    end == .Some(.Timeout { phase })
+}
+
+test "a server that never stops sending cannot outrun a limit" {
+    provide { Machine, ClientWith(local()) } {
+        let cases: Vec<(str, str, http.ClientTimeout, http.TimeoutPhase)> = [
+            ("\r\n", "body", .{ total_ms: 200, ..OFF }, .Total),
+            // An extension of a chunk's size. libcurl reads on without telling us anything.
+            ("Transfer-Encoding: chunked\r\n\r\n1;", "x", .{ total_ms: 200, ..OFF }, .Total),
+            ("Transfer-Encoding: chunked\r\n\r\n1;", "x", .{ idle_ms: 200, ..OFF }, .Idle),
+        ]
+        for (head, more, timeout, phase) in cases {
+            let endless: Vec<Act> = [.Take, send("HTTP/1.1 200 OK\r\n$head"), .Flood(std.bytes.of_str(std.text.repeat(more, 20_000)))]
+            let right = on_time(endless, phase is .Total) { lb, mut began => try outlasts(lb.url("/"), timeout, phase, mut began) }?
+            std.test.assert_eq("$more $phase", right, true)
+        }
+    }
+}
+
+test "libcurl is told to give up on connecting a second after we do" {
+    let limit = Limit { at_ns: 7_000_000_000, phase: .Connect }
+    assert connect_ms(.Some(limit), 2_000_000_000) == 6000
+    assert connect_ms(.Some(limit), 9_000_000_000) == 1000
+    assert connect_ms(.None, 0) == 2_147_483_647
+}
+
+/// Nanoseconds until curl's own next timer, once a connection to a server that says nothing has been under way for 400 ms.
+priv fn next_timer(connect_ms: u64) -> u64 needs { Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+    with_loopback([[.Drain]]) { lb =>
+        let e = engine_open()?
+        defer engine_close(move e)
+        let u = http.Url { scheme: .Https, host: "127.0.0.1", port: lb.port, target: "/" }
+        let f = flight_new(http.ClientRequest.get(http.url_text(u)), u, local(), limit_in(connect_ms, .Connect), .None)?
+        defer flight_close(move f)
+        transfer_start(mut f.transfer, mut e)?
+        // By then, only the timer for connecting is left.
+        let settled = std.sync.wait_clock_ns() + 400_000_000
+        while std.sync.wait_clock_ns() < settled {
+            engine_turn(mut e)?
+            engine_sleep(mut e, .Some(Limit { at_ns: settled, phase: .Total }))?
+        }
+        Native.engine_due(e.raw)
+    }?
+}
+
+test "libcurl hears of the limit for connecting" {
+    provide { Machine } {
+        assert next_timer(5000)? < 6_000_000_000
+        assert next_timer(0)? > 1_000_000_000_000
+    }
+}
+
+test "zero means no limit" {
+    assert limit_in(0, .Connect) is .None
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, .Rest(200), send("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n"), .Rest(200), send("a"), .Drain]]) { lb =>
+            assert http.Client.execute(http.ClientRequest.get(lb.url("/")).with_timeout(OFF))?.body == b"a"
+        }?
+    }
+}
+
+/// Cancels `tok`'s scope after 200 ms.
+priv fn cancel_soon(tok: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(200)) ?? ()
+    tok.cancel()
+}
+
+/// [[open_error]] in a scope that is cancelled while it waits.
+priv fn cancelled_open(url: str) -> Option<http.RequestError> needs { http.Client, std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let stopper = fork { cancel_soon(tok) }
+        let why = open_error(url, OFF)
+        std.tasks.Task.join_ok(move stopper)
+        why
+    }
+}
+
+test "nothing is sent on a kept connection once the scope is cancelled" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, reply("a"), .Take, reply("b"), .Drain]]) { lb =>
+            let _ = http.Client.get(lb.url("/"))?
+            let got = scope {
+                std.tasks.scope_token().cancel()
+                try http.Client.execute(http.ClientRequest.post(lb.url("/late")).with_text_body("x"))
+            }
+            assert told([got]) == ["RequestError.Cancelled"] && settles(lb, 1) == 1
+        }?
+    }
+}
+
+/// [[read_error]] in a scope that is cancelled while it waits.
+priv fn cancelled_read(mut handle: http.BodyHandle) -> Option<http.RequestError> needs { http.Client, std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let stopper = fork { cancel_soon(tok) }
+        let why = read_error(mut handle)
+        std.tasks.Task.join_ok(move stopper)
+        why
+    }
+}
+
+/// How many descriptors this process has open.
+priv fn descriptors() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/dev/fd")?.len() }
+
+/// Cancels an open of a `scheme` URL and counts the descriptors that are open afterwards.
+priv fn left_by_open(scheme: str) -> u64 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let right = on_time([.Drain]) { lb, _ => .Ok(cancelled_open("$scheme://127.0.0.1:${lb.port}/") == .Some(.Cancelled)) }?
+    assert right
+    descriptors()?
+}
+
+test "cancelling the scope ends an open at once and leaves nothing behind" {
+    provide { Machine, std.sys.SystemFs, ClientWith(local()) } {
+        for scheme in ["http", "https"] {
+            // The first round may open some that belong to the runtime.
+            let _ = left_by_open(scheme)?
+            let before = left_by_open(scheme)?
+            assert left_by_open(scheme)? == before
+        }
+    }
+}
+
+/// Whether a read of the body at `url`, which starts at `began`, ends as cancelled, and so does the next. The handle goes to `kept`, still open.
+priv fn cancels(url: str, mut kept: Vec<http.BodyHandle>, mut began: u64) -> bool needs { http.Client, std.tasks.Tasks } fails { http.ClientError } {
+    let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get(url).with_timeout(OFF))?)
+    began = std.sync.wait_clock_ns()
+    let why = cancelled_read(mut handle)
+    let again = read_error(mut handle)
+    kept.push_linear(move handle)
+    why == .Some(.Cancelled) && again == why
+}
+
+test "cancelling the scope ends a read at once and frees the response" {
+    provide { Machine, std.sys.SystemFs, ClientWith(local()) } {
+        let left: Vec<u64> = []
+        // Kept open, so whatever a response held must have gone with the cancelled read.
+        let kept = Vec.new_linear<http.BodyHandle>()
+        defer kept.drain_with { move h => http.Client.close_body_quiet(move h) }
+        for _ in 0..3 {
+            let right = on_time([.Take, send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"), .Drain]) { lb, mut began => try cancels(lb.url("/"), mut kept, mut began) }?
+            assert right
+            left.push(descriptors()?)
+        }
+        assert left[2] == left[1]
+    }
+}

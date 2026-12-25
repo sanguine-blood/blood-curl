@@ -1,0 +1,256 @@
+/// The differential test. The same requests and the same scripted answers go through Blood's own `http.ClientFetch` and through [[ClientWith]], and only what [[differences]] lists may come out differently.
+namespace curl
+
+/// What `http.ClientFetch` needs besides a [[Machine]].
+bundle Fetch = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, http.LiteralLookup }
+
+/// A request and what each connection to the server does. `HOST` in the URL stands for the server.
+struct Case { req: http.ClientRequest, server: Vec<Vec<Act>>, allow_http: bool = true, allow_private_ips: bool = true, ipv6: bool = false }
+
+/// A case in which the two are not meant to agree.
+struct Difference {
+    why: str
+    case: Case
+    /// The lines of [[trace]] that only `http.ClientFetch` leads to, with ` | ` between them.
+    theirs: str
+    /// The lines that only this package leads to.
+    ours: str
+}
+
+/// Every intended difference. The first one shows in each request that is sent, so its lines are taken out of all the others.
+priv fn differences() -> Vec<Difference> fails { http.InvalidHeader } {
+    let raw = http.ClientRequest.get("http://HOST/")
+    raw.headers.set_bytes("X", b"caf\xe9")?
+    let long = std.text.repeat("y", 1000)
+    let out = [
+        Difference { why: "it closes each connection after one request and we keep ours, and each gives its own name", case: get("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"), theirs: "> Connection: close | > User-Agent: blood", ours: "> User-Agent: $USER_AGENT" },
+        Difference { why: "it dials IPv4 addresses only", case: Case { ipv6: true, ..get("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi") }, theirs: "< connect", ours: "> GET / HTTP/1.1 | > Accept: */* | > Host: HOST | < 200 | < Content-Length: 2 | < hi" },
+        Difference { why: "a header value may hold bytes that are not UTF-8", case: Case { req: raw, server: [[.Take, reply("hi")]] }, theirs: "< RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { name: X, at: 4, byte: 0 } }", ours: "> GET / HTTP/1.1 | > Accept: */* | > Host: HOST | > X: caf\\xe9 | < 200 | < Content-Length: 2 | < hi" },
+        Difference { why: "a folded line is unfolded", case: get("HTTP/1.1 200 OK\r\nX: 1\r\n 2\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < X: 1 2 | < Content-Length: 2 | < hi" },
+        Difference { why: "libcurl takes a bare line feed for the end of a line", case: get("HTTP/1.1 200 OK\nX: 1\nContent-Length: 2\n\nhi"), theirs: "< malformed 0", ours: "< 200 | < X: 1 | < Content-Length: 2 | < hi" },
+        Difference { why: "a status without a reason may lack the space in between too", case: get("HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < Content-Length: 2 | < hi" },
+        Difference { why: "nobody gets to see the reason, so nobody checks it", case: get("HTTP/1.1 200 O\u{1}K\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < Content-Length: 2 | < hi" },
+        Difference { why: "libcurl looks for the words it knows in `Connection` and skips the rest", case: get("HTTP/1.1 200 OK\r\nConnection: a b\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < Connection: a b | < Content-Length: 2 | < hi" },
+        Difference { why: "interim heads are skipped, whatever they say and however many there are", case: get("${std.text.repeat("HTTP/1.1 103 Early Hints\r\nConnection: close\r\nContent-Length: 9\r\n\r\n", 20)}HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < Content-Length: 2 | < hi" },
+        Difference { why: "the size of a head is limited and not the number of its lines", case: get("HTTP/1.1 200 OK\r\n${std.text.repeat("X: 1\r\n", 1100)}Content-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | ${std.text.repeat("< X: 1 | ", 1100)}< Content-Length: 2 | < hi" },
+        Difference { why: "that limit is 256 KiB, and theirs is 1 MiB", case: get("HTTP/1.1 200 OK\r\n${std.text.repeat("X: $long\r\n", 300)}Content-Length: 2\r\n\r\nhi"), theirs: "< 200 | ${std.text.repeat("< X: $long | ", 300)}< Content-Length: 2 | < hi", ours: "< malformed 0" },
+        Difference { why: "a connection that ends before the head is complete is a failed transport, since there is no body yet", case: get("HTTP/1.1 200 OK\r\nX: 1\r\n"), theirs: "< body", ours: "< transport" },
+        Difference { why: "what does not begin like HTTP is malformed, however soon it ends", case: get("hi"), theirs: "< body", ours: "< malformed 0" },
+        Difference { why: "only a connection that was used before is worth a second try", case: Case { req: http.ClientRequest.get("http://HOST/"), server: [[.Take], [.Take, reply("hi")]] }, theirs: "> GET / HTTP/1.1 | > Accept: */* | > Connection: close | > Host: HOST | > User-Agent: blood | < 200 | < Content-Length: 2 | < hi", ours: "< transport" },
+        Difference { why: "a reset in the body is a failed read", case: Case { req: http.ClientRequest.post("http://HOST/").with_text_body("unread"), server: [[.TakeHead, send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab")]] }, theirs: "< transport", ours: "< body" },
+        Difference { why: "libcurl is not strict about how the lines between chunks end", case: get("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2 \r\nhi\r\n0\n\n"), theirs: "< malformed 0", ours: "< 200 | < Transfer-Encoding: chunked | < hi" },
+        Difference { why: "trailers are dropped, whatever they say", case: get("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nContent-Length: 5\r\n\r\n"), theirs: "< malformed 0", ours: "< 200 | < Transfer-Encoding: chunked | < hi" },
+        Difference { why: "a 205 should have no body, but one that ends clearly is passed on", case: get("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"), theirs: "< malformed 0", ours: "< 205 | < Transfer-Encoding: chunked | < hi" },
+        Difference { why: "a length that libcurl cannot count to is refused at once", case: get("HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775808\r\n\r\nhi"), theirs: "< too large 0", ours: "< malformed 0" },
+        Difference { why: "it reads the whole body before it says anything, and by then our caller has the status", case: get("HTTP/1.1 200 OK\r\nContent-Length: 2000\r\n\r\n${std.text.repeat("x", 2000)}"), theirs: "< too large 0", ours: "< too large 200" },
+    ]
+    for chunks in ["zz\r\nhi\r\n0\r\n\r\n", "2\r\nhix\r\n0\r\n\r\n", "fffffffffffffffff\r\nhi\r\n0\r\n\r\n"] {
+        out.push(Difference { why: "the same goes for a body that makes no sense", case: get("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$chunks"), theirs: "< malformed 0", ours: "< malformed 200" })
+    }
+    out
+}
+
+/// Requests that both send alike, or refuse in the same words.
+priv fn requests_alike() -> Vec<http.ClientRequest> fails { http.InvalidHeader } {
+    let out: Vec<http.ClientRequest> = []
+    let methods: Vec<http.Method> = [.Get, .Head, .Post, .Put, .Patch, .Delete, .Options, .Trace, .Query, .Connect]
+    for m in methods {
+        out.push(http.ClientRequest.new(m, "http://HOST/a?b=c"))
+        out.push(http.ClientRequest.new(m, "http://HOST/a?b=c").with_text_body("hi"))
+        out.push(http.ClientRequest.new(m, "http://HOST/a?b=c").with_text_body(""))
+    }
+    out.push(http.ClientRequest.put("http://HOST/").with_json_body("{\"a\": 1}"))
+    out.push(http.ClientRequest.put("http://HOST/").with_bytes_body([0, 255, 13, 10]))
+    let headers: Vec<Vec<(str, str)>> = [
+        [("User-Agent", "mine/1")], [("user-agent", "")], [("Accept", "a/b")], [("Accept", "")], [("Content-Type", "a/b")], [("CONTENT-TYPE", "")],
+        [("X", "")], [("X", " \ta b\t ")], [("X", "1"), ("Y", "2"), ("x", "3"), ("X", "1")], [("X", "a\tb")], [("X", "caf\u{e9}")], [("X", "a: b; c=\"d\", e")],
+        [("Host", "x")], [("Content-Length", "2")], [("Transfer-Encoding", "chunked")], [("Expect", "100-continue")], [("Expect", "x")], [("Expect", "")],
+        [("Connection", "keep-alive")], [("Connection", "Close")], [("Connection", "upgrade"), ("Upgrade", "x")], [("Connection", "te"), ("TE", "trailers")], [("Connection", "a b")], [("Connection", "x, host")], [("Connection", "x"), ("Connection", "close")],
+        [("Cookie", "a=b")], [("Authorization", "Basic x")], [("Proxy-Authorization", "Basic x")], [("Accept-Encoding", "gzip")], [("Range", "bytes=0-1")], [("If-None-Match", "\"x\"")], [("Referer", "x")], [("Trailer", "x")], [("Keep-Alive", "timeout=5")], [("Upgrade", "h2c")], [("HTTP2-Settings", "x")], [("Proxy-Connection", "x")],
+    ]
+    for set in headers {
+        let methods: Vec<http.Method> = [.Get, .Post, .Trace]
+        for m in methods {
+            let req = http.ClientRequest.new(m, "http://HOST/")
+            if m is .Post { req = req.with_text_body("hi") }
+            for (name, value) in set { req = req.with_added_header(name, value)? }
+            out.push(req)
+        }
+    }
+    let targets = [
+        "", "/", "?", "/?", "?a", "#f", "/#f", "/a#f", "/a?#f", "/a b", "/a%20b", "/a%2", "/a%zz", "/%00", "/a/../b", "/./a", "/a//b", "//a", "/a?b?c", "/a?b=%20&c=+", "/a;b,c:d@e", "/*", "/~a!$$&'(b)+=c", "/a\\b", "/a\"b", "/a<b>", "/a{b}", "/a|b", "/a^b", "/a`b",
+        "/a[b]", "/a?[b]", "/a?{b}", "/a?b'c", "/a?b|c", "/caf\u{e9}", "/a?caf\u{e9}", "/a?b#c?d", "/a\tb", "/a\r\nX: 1", "/${std.text.repeat("a", 9000)}", "/${std.text.repeat("a", 70_000)}",
+    ]
+    for t in targets { out.push(http.ClientRequest.get("http://HOST$t")) }
+    let urls = [
+        "", "x", "/", "HOST", "//HOST/", "http:", "http://", "http:///", "http://:80/", "HTTP://HOST/", "ftp://HOST/", "file:///etc/passwd", "ws://HOST/", " http://HOST/", "http://me@HOST/", "http://me:pw@HOST/", "http://@HOST/", "http://HOST@a/",
+        "http://127.0.0.1:0/", "http://127.0.0.1:65536/", "http://127.0.0.1:-1/", "http://127.0.0.1:x/", "http://127.0.0.1: 80/", "http://127.1/", "http://127.0.0.1./", "http://0177.0.0.1/", "http://0x7f.0.0.1/", "http://2130706433/", "http://256.0.0.1/", "http://127.0.0.1.1/", "http://1/",
+        "http://[::1/", "http://::1/", "http://[]/", "http://[x]/", "http://[::1]x/", "http://[127.0.0.1]/", "http://[fe80::1%en0]/", "http://a b/", "http://a\r\nb/", "http://caf\u{e9}.test/", "http://a%62.test/", "http://a..test/", "http://.test/", "http://${std.text.repeat("a", 64)}.test/", "http://a*b.test/", "http://a,b/", "http://a\\b/",
+    ]
+    for u in urls { out.push(http.ClientRequest.get(u)) }
+    out
+}
+
+/// What a server may say, right or wrong, that both make the same of.
+priv fn answers_alike() -> Vec<Vec<u8>> {
+    let ok = "HTTP/1.1 200 OK\r\n"
+    let hi = "Content-Length: 2\r\n\r\nhi"
+    let chunks = "2\r\nhi\r\n0\r\n\r\n"
+    let heads = [
+        // Bodies and how they end.
+        "$ok$hi", "HTTP/1.0 200 OK\r\n$hi", "$ok\r\nhi", "HTTP/1.0 200 OK\r\n\r\nhi", "${ok}Transfer-Encoding: chunked\r\n\r\n$chunks", "${ok}transfer-encoding:\tCHUNKED \r\n\r\n$chunks", "${ok}Content-Length: 0\r\n\r\n", "${ok}Content-Length: 2\r\n\r\nhi and more",
+        "${ok}Transfer-Encoding: chunked\r\n\r\n2;a=b\r\nhi\r\n0;c\r\n\r\n", "${ok}Transfer-Encoding: chunked\r\n\r\n0002\r\nhi\r\n000\r\n\r\n", "${ok}Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX: 1\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\n\r\n", "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 304 Not Modified\r\nContent-Length: 2\r\n\r\n", "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\nhi",
+        // Bodies that end too soon.
+        "${ok}Content-Length: 5\r\n\r\nhi", "${ok}Content-Length: 5\r\n\r\n", "${ok}Transfer-Encoding: chunked\r\n\r\n5\r\nhi", "${ok}Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n", "${ok}Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n",
+        // Heads that contradict themselves about the body.
+        "${ok}Content-Length: 2\r\n$hi", "${ok}Content-Length: 02\r\n$hi", "${ok}Content-Length: 3\r\n$hi", "${ok}Content-Length: 2, 2\r\n\r\nhi", "${ok}Content-Length: +2\r\n\r\nhi", "${ok}Content-Length: -2\r\n\r\nhi", "${ok}Content-Length: 2x\r\n\r\nhi", "${ok}Content-Length: 0x2\r\n\r\nhi", "${ok}Content-Length:\r\n\r\nhi", "${ok}Content-Length: 99999999999999999999\r\n\r\nhi",
+        "${ok}Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n$chunks", "${ok}Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n$chunks", "${ok}Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n$chunks", "${ok}Transfer-Encoding: gzip, chunked\r\n\r\n$chunks", "${ok}Transfer-Encoding: chunked, gzip\r\n\r\n$chunks", "${ok}Transfer-Encoding: gzip\r\n\r\nhi", "${ok}Transfer-Encoding: identity\r\n$hi", "${ok}Transfer-Encoding: xchunked\r\n\r\n$chunks", "${ok}Transfer-Encoding:\r\n$hi", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$chunks",
+        "HTTP/1.1 204 No Content\r\n$hi", "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 205 Reset Content\r\n$hi", "HTTP/1.1 304 Not Modified\r\nContent-Length: x\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\n$hi",
+        // Status lines.
+        "HTTP/1.1 200 \r\n$hi", "HTTP/1.1 200 a\tb caf\u{e9}\r\n$hi", "HTTP/1.1 599 Odd\r\n$hi", "HTTP/1.1 600 Odd\r\n$hi", "HTTP/1.1 999 Odd\r\n$hi", "HTTP/1.1 099 Odd\r\n$hi", "HTTP/1.1 20 Odd\r\n$hi", "HTTP/1.1 2000 Odd\r\n$hi", "HTTP/1.1 200\tOK\r\n$hi", "HTTP/1.1  200 OK\r\n$hi", "HTTP/1.1\t200 OK\r\n$hi", "HTTP/1.2 200 OK\r\n$hi", "HTTP/2 200 OK\r\n$hi", "HTTP/2.0 200 OK\r\n$hi", "http/1.1 200 OK\r\n$hi", "ICY 200 OK\r\n$hi", "\r\n$ok$hi", "nonsense\r\n\r\n",
+        // Header lines.
+        "${ok}X:\r\nx: 2\r\nX:  a \t b \r\nY: 1\r\nX: 2\r\n$hi", "${ok}a!#$$%&'*+-.^_`|~0: 1\r\n$hi", "${ok}X: caf\u{e9}\r\n$hi", "${ok}X : 1\r\n$hi", "${ok}X y: 1\r\n$hi", "${ok}no colon\r\n$hi", "${ok}: no name\r\n$hi", "${ok}X: a\0b\r\n$hi", "${ok}X: a\rb\r\n$hi", "${ok}X: a\u{1}b\r\n$hi", "${ok}X: a\u{7f}b\r\n$hi",
+        // What libcurl could act on by itself.
+        "HTTP/1.1 302 Found\r\nLocation: /b\r\n$hi", "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n$hi", "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n$hi", "HTTP/1.1 417 Expectation Failed\r\n$hi", "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/9\r\n$hi",
+        "${ok}Content-Encoding: gzip\r\n$hi", "${ok}Set-Cookie: a=b\r\nSet-Cookie: c=d\r\nStrict-Transport-Security: max-age=9\r\nAlt-Svc: h2=\":1\"\r\n$hi", "${ok}Connection: close\r\n$hi", "${ok}Connection: keep-alive\r\nKeep-Alive: timeout=0\r\n$hi",
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n$ok$hi",
+    ]
+    let out = [std.bytes.of_str(h) for h in heads]
+    out.push(b"HTTP/1.1 200 \xe9\r\nX: \xff\x80 \xe9\r\nContent-Length: 2\r\n\r\n\xff\x00")
+    out
+}
+
+/// A `GET` that is answered with `answer`, after which the server closes the connection.
+priv fn get(answer: str) -> Case { Case { req: http.ClientRequest.get("http://HOST/"), server: [[.Take, send(answer)]] } }
+
+/// `bytes` as text in which every one of them shows.
+priv fn visible(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in bytes {
+        if b >= ' ' && b < 0x7f { out.push(b) } else { out.push_str("\\x${std.enc.hex_str([b])}") }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Everything that can be compared about a case, a line for each part: the requests as the server read them, their header lines sorted, and then the answer as the caller got it.
+priv fn trace(case: Case, batch: bool) -> Vec<str> needs { http.Client, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (name, at) = if case.ipv6 { ("[::1]", std.sys.SocketAddr.localhost_v6(0)) } else { ("127.0.0.1", std.sys.SocketAddr.localhost(0)) }
+    with_loopback(case.server, at) { lb =>
+        let host = "$name:${lb.port}"
+        // Large enough for all bodies but one.
+        let req = case.req.clone().with_timeout(.{ total_ms: 10_000, ..OFF }).with_max_response_bytes(1000)
+        req.url = req.url.replace("HOST", host)
+        let answer = try ask(req, batch)
+        let out: Vec<str> = []
+        for t in lb.requests() {
+            out.push("> ${t.line()}")
+            let lines: Vec<str> = []
+            let from = std.bytes.find(t.head, 0, t.head.len(), b"\r\n") + 2
+            while from < t.head.len() - 2 {
+                let end = std.bytes.find(t.head, from, t.head.len(), b"\r\n")
+                lines.push("> ${visible(trim(t.head[from..end]))}")
+                from = end + 2
+            }
+            lines.sort()
+            out.append_move(move lines)
+            if !t.body.is_empty() { out.push("> ${visible(t.body)}") }
+        }
+        match answer {
+            .Ok(r) => {
+                out.push("< ${r.status}")
+                for h in r.headers.entries() { out.push("< ${h.name}: ${visible(h.value.view_of())}") }
+                if !r.body.is_empty() { out.push("< ${visible(r.body)}") }
+            }
+            .Err(e) => out.push("< ${kind_of(e)}")
+        }
+        [l.replace(host, "HOST") for l in out]
+    }?
+}
+
+/// The lines of `a` that `b` does not have, or has less often.
+priv fn beyond(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let rest = b.clone()
+    let out: Vec<str> = []
+    for line in a {
+        if (try rest.index_of(line)) is .Ok(i) { let _ = rest.try_remove(i) } else { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Runs `case` with both. Whatever is not as `theirs` and `ours` say comes back as a line of text, and so does a batch that differs from a single request. The lines in `usual` are left out.
+priv fn compare(what: str, case: Case, theirs: str, ours: str, usual: (str, str)) -> str needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Native } fails { std.sys.IoError } {
+    let (allow_http, allow_private_ips) = (case.allow_http, case.allow_private_ips)
+    let a = provide { http.ClientFetch(http.ClientFetchConfig { allow_http, allow_private_ips }) } { trace(case, false)? }
+    let (b, batched) = provide { ClientWith(Config { allow_http, allow_private_ips }) } { (trace(case, false)?, trace(case, true)?) }
+    let only = (std.text.join(beyond(beyond(a, b), usual.0.split(" | ")), " | "), std.text.join(beyond(beyond(b, a), usual.1.split(" | ")), " | "))
+    if only.0 == theirs && only.1 == ours && batched == b { "" } else { "$what\n  only http.ClientFetch: ${only.0}\n  only curl.Client: ${only.1}\n  all of curl.Client in a batch: ${std.text.join(batched, " | ")}\n" }
+}
+
+test "the two differ as intended" {
+    provide { Machine, Fetch } {
+        let wrong = ""
+        let usual = ("", "")
+        for d in differences()? {
+            if d.case.ipv6 && !has_ipv6() { continue }
+            wrong.push(compare(d.why, d.case, d.theirs, d.ours, usual)?)
+            if usual.0.is_empty() { usual = (d.theirs.clone(), d.ours.clone()) }
+        }
+        std.test.assert_eq(wrong, wrong.is_empty(), true)
+    }
+}
+
+/// The lines that differ in every request.
+priv fn usual() -> (str, str) fails { http.InvalidHeader } {
+    let first = differences()?[0].clone()
+    (first.theirs, first.ours)
+}
+
+// The rest is in several tests because the time that a test may take is limited, and a busy machine needs a lot of it.
+
+test "the two agree on requests" {
+    provide { Machine, Fetch } {
+        let wrong = ""
+        let usual = usual()?
+        for req in requests_alike()? { wrong.push(compare("${req.method} ${req.url}", Case { req: req.clone(), server: [[.Take, reply("hi")]] }, "", "", usual)?) }
+        std.test.assert_eq(wrong, wrong.is_empty(), true)
+    }
+}
+
+test "the two agree on answers" {
+    provide { Machine, Fetch } {
+        let wrong = ""
+        let usual = usual()?
+        for bytes in answers_alike() {
+            for m in [http.Method.Get, http.Method.Head] { wrong.push(compare("$m ${visible(bytes)}", Case { req: http.ClientRequest.new(m, "http://HOST/"), server: [[.Take, .Send(bytes.clone())]] }, "", "", usual)?) }
+        }
+        std.test.assert_eq(wrong, wrong.is_empty(), true)
+    }
+}
+
+test "the two agree when the caller asks first and the server has its answer before the body" {
+    provide { Machine, Fetch } {
+        let wrong = ""
+        let usual = usual()?
+        for m in [http.Method.Post, http.Method.Put] {
+            let req = http.ClientRequest.new(m, "http://HOST/").with_text_body("hi").with_header("Expect", "100-continue")?
+            for status in ["100 Continue\r\n\r\nHTTP/1.1 200 OK", "200 OK", "413 Content Too Large", "417 Expectation Failed"] {
+                let answer = "HTTP/1.1 $status\r\nContent-Length: 2\r\n\r\nno"
+                wrong.push(compare("$m that expects 100-continue and gets $status", Case { req: req.clone(), server: [[.TakeHead, send(answer), .Drain]] }, "", "", usual)?)
+            }
+        }
+        std.test.assert_eq(wrong, wrong.is_empty(), true)
+    }
+}
+
+test "the two refuse the same requests for where they lead" {
+    provide { Machine, Fetch } {
+        let wrong = ""
+        let usual = usual()?
+        for url in ["http://HOST/", "https://HOST/", "http://10.0.0.1/", "https://169.254.169.254/", "http://[::1]/", "https://[::1]:8443/a", "http://[::ffff:127.0.0.1]/", "http://[64:ff9b::a00:1]/", "http://[2002:7f00:1::]/", "http://[fd00::1]/"] {
+            for allow_http in [false, true] { wrong.push(compare(url, Case { req: http.ClientRequest.get(url), server: [], allow_http, allow_private_ips: false }, "", "", usual)?) }
+        }
+        std.test.assert_eq(wrong, wrong.is_empty(), true)
+    }
+}

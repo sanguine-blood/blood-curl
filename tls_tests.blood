@@ -1,0 +1,131 @@
+/// Which TLS error a failed handshake becomes. The certificates themselves are tested against a real server, in `scripts/tls-test.sh`.
+namespace curl
+
+test "a handshake that a server breaks off says how" {
+    provide { Machine, ClientWith(local()) } {
+        // LibreSSL calls an answer that is not TLS at all a wrong version of it.
+        let not_tls: http.TlsErrorKind = if version().contains("LibreSSL") { .Handshake } else { .Protocol }
+        let cases: Vec<(str, Vec<Act>, http.TlsErrorKind)> = [
+            ("not TLS", [.Notice, send("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"), .Drain], not_tls),
+            ("closed at once", [], .Closed),
+            ("closed later", [.Notice], .Closed),
+            ("handshake_failure", alert(40), .Handshake),
+            ("bad_certificate", alert(42), .BadCert),
+            ("certificate_expired", alert(45), .Expired),
+            ("unknown_ca", alert(48), .UnknownCa),
+            ("protocol_version", alert(70), .Handshake),
+            ("unrecognized_name", alert(112), .HostnameMismatch),
+            ("certificate_required", alert(116), .BadCert),
+            ("no_application_protocol", alert(120), .Handshake),
+        ]
+        for (name, script, want) in cases { std.test.assert_eq(name, outcome(script, "https")?, "tls $want") }
+    }
+}
+
+/// A server that answers the greeting with a fatal TLS alert.
+priv fn alert(code: u8) -> Vec<Act> { [.Notice, .Send([21, 3, 3, 0, 2, 2, code]), .Drain] }
+
+test "the verdict on a certificate comes before the message, and the message before the code" {
+    // What libcurl 8.7.1 with LibreSSL, and 8.18.0 and 7.80.0 with OpenSSL, really say.
+    let cases: Vec<(i32, i64, str, http.TlsErrorKind)> = [
+        (60, 10, "SSL certificate problem: certificate has expired", .Expired),
+        (60, 9, "SSL certificate OpenSSL verify result: certificate is not yet valid (9)", .Expired),
+        (60, 18, "SSL certificate problem: self signed certificate", .UnknownCa),
+        (60, 20, "SSL certificate OpenSSL verify result: unable to get local issuer certificate (20)", .UnknownCa),
+        (60, 62, "", .HostnameMismatch),
+        (60, 23, "", .BadCert),
+        (60, 1, "SSL: no alternative certificate subject name matches target host name 'localhost'", .HostnameMismatch),
+        (60, 1, "SSL: no alternative certificate subject name matches target ipv4 address '127.0.0.1'", .HostnameMismatch),
+        (60, 0, "", .BadCert),
+        (77, 1, "error setting certificate verify locations:  CAfile: /nonexistent.pem CApath: none", .UnknownCa),
+        (77, 1, "error adding trust anchors from file: /nonexistent.pem", .UnknownCa),
+        (58, 1, "unable to set private key file: '/nonexistent.key' type PEM", .BadCert),
+        (43, 1, "unable to set private key file: '/nonexistent.key' type PEM", .BadCert),
+        (35, 1, "LibreSSL/3.3.6: error:1401E410:SSL routines:CONNECT_CR_FINISHED:sslv3 alert handshake failure", .Handshake),
+        (35, 1, "TLS connect error: error:0A000410:SSL routines::ssl/tls alert handshake failure", .Handshake),
+        (35, 1, "TLS connect error: error:0A00042E:SSL routines::tlsv1 alert protocol version", .Handshake),
+        (35, 1, "LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to 127.0.0.1:443 ", .Closed),
+        (35, 1, "LibreSSL SSL_connect: SSL_ERROR_ZERO_RETURN in connection to 127.0.0.1:443 ", .Closed),
+        (35, 1, "TLS connect error: error:00000000:lib(0)::reason(0)", .Closed),
+        (35, 1, "error:0A000126:SSL routines::unexpected eof while reading", .Closed),
+        (35, 1, "Recv failure: Connection reset by peer", .Closed),
+        (35, 1, "TLS connect error: error:0A00010B:SSL routines::wrong version number", .Protocol),
+        (56, 0, "OpenSSL SSL_read: OpenSSL/3.5.5: error:0A00045C:SSL routines::tlsv13 alert certificate required, errno 0", .BadCert),
+        (56, 0, "OpenSSL SSL_read: OpenSSL/3.5.5: error:0A000418:SSL routines::tlsv1 alert unknown ca, errno 0", .UnknownCa),
+        (56, 0, "OpenSSL SSL_read: OpenSSL/3.5.5: error:0A000415:SSL routines::ssl/tls alert certificate expired, errno 0", .Expired),
+    ]
+    for (code, verify, message, want) in cases { std.test.assert_eq("$code $verify $message", tls_kind(code, verify, message), want) }
+}
+
+test "a TLS file that cannot be used fails the request and is named in the error" {
+    provide { Machine } {
+        // libcurl reads the files before it greets the server, so any server will do. The second path is there, but holds no certificate.
+        for path in ["/nonexistent/a.pem", "/etc/hosts"] {
+            let identity = Identity { cert_file: path.clone(), key_file: "/nonexistent/b.pem" }
+            let cases: Vec<(Config, http.TlsErrorKind)> = [(Config { identity: .Some(identity), ..local() }, .BadCert), (Config { ca_file: .Some(path.clone()), ..local() }, .UnknownCa)]
+            for (config, want) in move cases {
+                provide { ClientWith(config) } {
+                    with_loopback([[.Drain]]) { lb =>
+                        assert refusal(http.ClientRequest.get("https://127.0.0.1:${lb.port}/")) is .Some(.Tls { kind, detail }) && kind == want && detail.contains(path)
+                    }?
+                }
+            }
+        }
+    }
+}
+
+/// The detail of the failure in `r`.
+priv fn why(r: Result<(), Failure>) -> str {
+    if r is .Err(.Request { kind: .Transport { detail } }) { detail.clone() } else { "" }
+}
+
+test "an option that libcurl refuses fails the request and is named" {
+    provide { Machine } {
+        let t = transfer_open()?
+        defer transfer_close(move t)
+        let refused = [
+            // No such option, no such version, a text for a number, and a path that C would cut short at the NUL.
+            ("SSL_VERIFYPEAR", why(try transfer_number(mut t, c"SSL_VERIFYPEAR", 1))),
+            ("SSLVERSION", why(try transfer_number(mut t, c"SSLVERSION", 99))),
+            ("SSL_VERIFYHOST", why(try transfer_text(mut t, c"SSL_VERIFYHOST", "2"))),
+            ("SSL_VERIFYPEER", why(try transfer_unset(mut t, c"SSL_VERIFYPEER"))),
+            ("CAINFO", why(try transfer_text(mut t, c"CAINFO", "/mine.pem\0/else"))),
+            ("HTTPHEADER", why(try transfer_header(mut t, b"X: a\0b"))),
+        ]
+        for (name, detail) in refused { std.test.assert_eq(detail, detail.starts_with("libcurl refused CURLOPT_$name: "), true) }
+        transfer_number(mut t, c"SSL_VERIFYPEER", 1)?
+    }
+}
+
+test "a request can be sent again when an old connection ends without an answer, whatever libcurl calls that" {
+    let u = http.Url { scheme: .Https, host: "a.test", port: 443, target: "/" }
+    for (code, message) in [
+        (0i32, ""),
+        (16, "Error in the HTTP2 framing layer"),
+        (52, "Empty reply from server"),
+        (55, "OpenSSL SSL_write: error:0A0000CF:SSL routines::protocol is shutdown, errno 0"),
+        (56, "LibreSSL SSL_read: error:1404C3F2:SSL routines:ST_OK:sslv3 alert unexpected message, errno 0"),
+        // From libcurl 7.80 and from 7.88.
+        (92, "HTTP/2 stream 5 was not closed cleanly before end of the underlying stream"),
+        (18, "HTTP/2 stream 5 was not closed cleanly before end of the underlying stream"),
+    ] {
+        let p = Progress { code, sent: 1, reused: 1, written: 1, done: 1 }
+        std.test.assert_eq(message, failure_of(p, message, u) is .Stale { .. }, true)
+        // The last one has flooded us, and could do it again.
+        for once in [Progress { reused: 0, ..p }, Progress { head_len: 9, ..p }, Progress { fault: FAULT_FLOOD, ..p }] {
+            std.test.assert_eq("not $message", failure_of(once, message, u) is .Request { .. }, true)
+        }
+    }
+    // Here the server gave up the request and kept the connection.
+    assert failure_of(Progress { code: 92, sent: 1, reused: 1, done: 1 }, "HTTP/2 stream 3 was not closed cleanly: INTERNAL_ERROR (err 2)", u) is .Request { kind: .Transport { .. } }
+}
+
+test "a certificate refused after the handshake is a TLS failure, a lost connection is not" {
+    let u = http.Url { scheme: .Https, host: "a.test", port: 443, target: "/" }
+    let refused = failure_of(Progress { code: 56, sent: 1, done: 1 }, "OpenSSL SSL_read: OpenSSL/3.5.5: error:0A00045C:SSL routines::tlsv13 alert certificate required, errno 0", u)
+    std.test.assert_eq("refused", kind_of(failure_error(refused, .Get, "")), "tls ${http.TlsErrorKind.BadCert}")
+    for message in ["Recv failure: Connection reset by peer", "OpenSSL SSL_read: error:0A000126:SSL routines::unexpected eof while reading, errno 0"] {
+        let lost = failure_of(Progress { code: 56, sent: 1, done: 1 }, message, u)
+        std.test.assert_eq(message, kind_of(failure_error(lost, .Get, "")), "transport")
+    }
+}

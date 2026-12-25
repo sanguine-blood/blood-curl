@@ -1,0 +1,126 @@
+/// Handles that a client did not give out or has already taken back, and responses that nobody closes.
+namespace curl
+
+priv const FOREIGN: str = "body handle belongs to a different http.Client provider"
+priv const STALE: str = "body handle is invalid or already closed"
+
+/// The detail of the error in `r`, if it is one about a handle.
+priv fn complaint<T>(r: Result<T, http.ClientError>) -> str {
+    if r is .Err(.Request { kind: .BodyRead { detail }, .. }) { detail.clone() } else { "" }
+}
+
+/// Another handle for the response that `store` has in `slot`, which a caller could not make.
+priv fn copy(store: std.sync.Mutex<Store>, slot: u32, gen: u32) -> http.BodyHandle { store.with { mut s => http.BodyHandle.mint(s.mint, slot, gen) } }
+
+test "a handle from another client is refused and leaves both clients alone" {
+    provide { Machine } {
+        let ours = store_new(local())
+        defer store_close(move ours)
+        let theirs = store_new(local())
+        defer store_close(move theirs)
+        with_loopback([answers(1), answers(1)]) { lb =>
+            let req = http.ClientRequest.get(lb.url("/"))
+            // The first response of each client, so both have slot 0 and generation 1.
+            let (_, _, a) = http.OpenedResponse.into_parts(client_open(ours, local(), req)?)
+            defer store_drop(ours, move a) ?? ()
+            let (_, _, b) = http.OpenedResponse.into_parts(client_open(theirs, local(), req)?)
+            defer store_drop(theirs, move b) ?? ()
+            std.test.assert_eq("read", complaint(try store_read(theirs, a, 10)), FOREIGN)
+            std.test.assert_eq("close", complaint(try store_drop(theirs, copy(ours, 0, 1))), FOREIGN)
+            assert store_read(ours, a, 10)?.data == b"hi"
+            assert store_read(theirs, b, 10)?.data == b"hi"
+        }?
+    }
+}
+
+test "a handle is good for one close and never reaches the slot's next response" {
+    provide { Machine } {
+        let store = store_new(local())
+        defer store_close(move store)
+        with_loopback([answers(3), answers(3)]) { lb =>
+            let req = http.ClientRequest.get(lb.url("/"))
+            let (_, _, first) = http.OpenedResponse.into_parts(client_open(store, local(), req)?)
+            store_drop(store, move first)?
+            let (_, _, second) = http.OpenedResponse.into_parts(client_open(store, local(), req)?)
+            defer store_drop(store, move second) ?? ()
+
+            // The second response has the first one's slot, but not its generation. Slot 7 was never used.
+            for (slot, gen) in [(0u32, 1u32), (0, 3), (7, 1)] {
+                let old = copy(store, slot, gen)
+                std.test.assert_eq("read", complaint(try store_read(store, old, 10)), STALE)
+                std.test.assert_eq("close", complaint(try store_drop(store, move old)), STALE)
+            }
+            assert store_read(store, second, 10)?.data == b"hi"
+
+            // Had a stale close freed the slot, these two would get the same one.
+            let (_, _, third) = http.OpenedResponse.into_parts(client_open(store, local(), req)?)
+            defer store_drop(store, move third) ?? ()
+            assert store.with { mut s => s.slots.len() } == 2
+            assert store_read(store, third, 10)?.data == b"hi"
+        }?
+    }
+}
+
+test "a slot can be used more often than its generations can be counted" {
+    provide { Machine } {
+        let store = store_new(local())
+        defer store_close(move store)
+        with_loopback([answers(3)]) { lb =>
+            for gen in [1u32, std.u32.MAX, 1] {
+                if gen == std.u32.MAX { store.with { mut s => s.slots[0].gen = gen } }
+                let (_, _, handle) = http.OpenedResponse.into_parts(client_open(store, local(), http.ClientRequest.get(lb.url("/")))?)
+                std.test.assert_eq("$gen", store.with { mut s => s.slots[0].gen }, gen)
+                defer store_drop(store, move handle) ?? ()
+                assert store_read(store, handle, 10)?.data == b"hi"
+            }
+        }?
+    }
+}
+
+test "closing works after a failure and in a cancelled scope" {
+    provide { Machine } {
+        let store = store_new(local())
+        defer store_close(move store)
+        with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")], answers(1)]) { lb =>
+            let req = http.ClientRequest.get(lb.url("/"))
+            let (_, _, failed) = http.OpenedResponse.into_parts(client_open(store, local(), req)?)
+            assert (try store_read(store, failed, 10)) is .Err
+            store_drop(store, move failed)?
+            let (_, _, open) = http.OpenedResponse.into_parts(client_open(store, local(), req)?)
+            let closed = scope {
+                std.tasks.scope_token().cancel()
+                try store_drop(store, move open)
+            }
+            assert closed is .Ok && store.with { mut s => s.free.len() } == 1
+        }?
+    }
+}
+
+/// Leaves one response half read, one unread and one connection idle.
+priv fn abandon(url: str) needs { http.Client } fails { http.ClientError } {
+    for read in [true, false] {
+        let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get(url))?)
+        defer lose(move handle)
+        if read { let _ = http.Client.read_body(mut handle, 1000)? }
+    }
+    let _ = http.Client.get(url)?
+}
+
+/// Takes a handle apart with a stranger's key, which uses it up without closing anything.
+priv fn lose(move handle: http.BodyHandle) { let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle) }
+
+test "a client that ends frees the responses that nobody closed" {
+    provide { Machine, std.sys.SystemFs } {
+        let len: u64 = 5_000_000
+        let big: Vec<Act> = [.Take, send("HTTP/1.1 200 OK\r\nContent-Length: $len\r\n\r\n"), .Pour(len), .Drain]
+        let left: Vec<u64> = []
+        for _ in 0..3 {
+            with_loopback([big.clone(), big.clone(), answers(1)]) { lb =>
+                provide { ClientWith(local()) } { abandon(lb.url("/"))? }
+            }?
+            left.push(descriptors()?)
+        }
+        // The first round may have opened some that belong to the runtime.
+        assert left[2] == left[1]
+    }
+}

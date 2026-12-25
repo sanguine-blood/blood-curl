@@ -1,0 +1,9 @@
+/// Prints the page at a URL by way of the proxy that the environment names, if there is one.
+namespace fetch.proxied
+
+pub fn main() needs { std.sys.Env } fails { http.ClientError, std.sys.IoError } {
+    let config = curl.Config { proxy: curl.Proxy.from_env().with_bypass(["intranet.example"]) }
+    provide { curl.System, curl.ClientWith(move config) } {
+        fetch.print_page(std.os.args().get(0) ?? "https://example.com/")?
+    }
+}

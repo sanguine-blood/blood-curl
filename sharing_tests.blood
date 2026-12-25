@@ -1,0 +1,89 @@
+/// One client in the hands of many workers. The thread sanitizer has the most to say about these.
+namespace curl
+
+/// Reads the answer to a GET of `url` in small pieces, or closes it after `most` of them.
+priv fn in_pieces(url: str, most: u64) -> str needs { http.Client } fails { http.ClientError } {
+    let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get(url))?)
+    defer http.Client.close_body_quiet(move handle)
+    let body: Vec<u8> = []
+    for _ in 0..most {
+        let chunk = http.Client.read_body(mut handle, 3)?
+        body.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    std.text.from_utf8_lossy(body.view_of())
+}
+
+/// One worker's share: whether everything it asked for came back, and nothing that another one asked for.
+priv fn worker(base: str, n: u64) -> bool needs { http.Client } fails { http.ClientError } {
+    for round in 0u64..16 {
+        let path = "/worker-$n/round-$round"
+        let right = match (n + round) % 4 {
+            0 => told(http.Client.execute_all([http.ClientRequest.get("$base$path/$i") for i in 0u64..4], 3)) == ["$path/$i" for i in 0u64..4]
+            1 => in_pieces("$base$path", 1000)? == path
+            2 => in_pieces("$base$path", 2)? == path[0..6]
+            _ => http.Client.get("$base$path")?.body == std.bytes.of_str(path)
+        }
+        if !right { return false }
+    }
+    true
+}
+
+test "workers can open, read, close and run batches on one client side by side" {
+    provide { Machine, ClientWith(local()) } {
+        let scripts: Vec<Vec<Act>> = [[if i % 2 == 0 { Act.Take } else { Act.Echo } for i in 0u64..64] for _ in 0u64..200]
+        with_loopback(scripts) { lb =>
+            let base = lb.url("")
+            let right = std.tasks.par_map([i for i in 0u64..8]) { i => worker(base, i) ?? false }
+            assert right == Vec.filled(8, true)
+            assert lb.requests().len() == 8 * 4 * (4 + 3)
+        }?
+    }
+}
+
+/// Asks for `path` in the way that `kind` stands for, and has the answer's body when the server lets go of it.
+priv fn waits(lb: Loopback, kind: str, path: str) -> str needs { http.Client } {
+    let url = lb.url(path)
+    match kind {
+        "batch" => told(http.Client.execute_all([http.ClientRequest.get(url)], 0))[0].clone()
+        "read" => in_pieces(url, 1000) ?? "failed"
+        _ => if (try http.Client.get(url)) is .Ok(r) { std.text.from_utf8_lossy(r.body.view_of()) } else { "failed" }
+    }
+}
+
+test "a call that waits keeps nobody else from the client" {
+    provide { Machine, ClientWith(local()) } {
+        let late: Vec<Act> = [.Take, .Hold, .Echo, .Drain]
+        let halfway: Vec<Act> = [.Take, send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n/s"), .Hold, send("low"), .Drain]
+        for (kind, script) in [("open", late.clone()), ("read", halfway), ("batch", late)] {
+            with_loopback([script.clone(), answers(1)]) { lb =>
+                scope {
+                    let slow = fork { waits(lb, kind, "/slow") }
+                    assert lb.reads(1)
+                    std.test.assert_eq("beside $kind", waits(lb, "open", "/"), "hi")
+                    lb.release()
+                    std.test.assert_eq(kind, std.tasks.Task.join_ok(move slow), "/slow")
+                }
+            }?
+        }
+    }
+}
+
+test "more calls can wait than there are workers" {
+    provide { Machine, ClientWith(local()) } {
+        // More would need too many descriptors. Each takes up to eight here, and a process may have no more than 256.
+        let count: u64 = 20
+        with_loopback([held_echoes(1) for _ in 0..count]) { lb =>
+            scope {
+                let calls = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+                for i in 0..count { calls.push_linear(fork { waits(lb, "open", "/$i") == "/$i" }) }
+                // None is answered before all have been sent.
+                let sent = lb.reads(count)
+                for _ in 0..count { lb.release() }
+                let answered: u64 = 0
+                calls.drain_with { move c => if std.tasks.Task.join_ok(move c) { answered += 1 } }
+                assert sent && answered == count
+            }
+        }?
+    }
+}

@@ -1,0 +1,65 @@
+namespace curl
+
+/// An `http.Client` on the system's libcurl, with the strict defaults of [[Config]].
+pub layer Client: http.Client needs { Native, std.sys.Poll } {
+    let config: Config = Config.default()
+    // bandage-ignore-next-line code-duplication -- a layer cannot be defined as another layer with its argument filled in
+    let store: std.sync.Mutex<Store> = store_new(config)
+    defer store_close(move store)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { client_open(store, config, req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { store_read(store, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { store_drop(store, move handle)? }
+    /// Opens connections of its own for the batch, and closes them after it. The idle ones that `open` uses are left alone.
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { client_batch(config, reqs, max_in_flight) }
+}
+
+/// [[Client]] with settings of your own.
+pub layer ClientWith(move config: Config): http.Client needs { Native, std.sys.Poll } {
+    defer config_close(move config)
+    let store: std.sync.Mutex<Store> = store_new(config)
+    defer store_close(move store)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { client_open(store, config, req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { store_read(store, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { store_drop(store, move handle)? }
+    /// Opens connections of its own for the batch, and closes them after it. The idle ones that `open` uses are left alone.
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { client_batch(config, reqs, max_in_flight) }
+}
+
+/// Overwrites the one secret that a configuration can hold.
+priv fn config_close(move c: Config) { proxy_wipe(mut c.proxy) }
+
+/// What a client needs in a `main`: `provide { curl.System, curl.ClientWith(config) }`.
+pub bundle System = { std.sys.Host, std.tasks.PoolTasks, Native }
+
+/// Everything a `main` needs to make requests with [[Client]].
+// `Client` cannot use an extern service that stands next to it in the same bundle, so `Native` comes in one of its own.
+pub bundle Host = { System, Client }
+
+priv fn client_open(store: std.sync.Mutex<Store>, config: Config, req: http.ClientRequest) -> http.OpenedResponse needs { Native, std.sys.Poll } fails { http.ClientError } {
+    match try client_exchange(store, config, req) {
+        .Ok(opened) => {
+            // Taking the pair apart in the pattern would copy the headers and leave the copy behind unwiped.
+            let (x, head) = move opened
+            let Head { status, headers } = move head
+            http.OpenedResponse.new(status, move headers, store_add(store, move x))
+        }
+        .Err(f) => fail failure_error(move f, req.method, req.url)
+    }
+}
+
+priv fn client_exchange(store: std.sync.Mutex<Store>, config: Config, req: http.ClientRequest) -> (Exchange, Head) needs { Native, std.sys.Poll } fails { Failure } {
+    let total = limit_in(req.timeout.total_ms, .Total)
+    limit_check(total)?
+    let u = request_check(req, config)?
+    let engine = if request_closes(req) { engine_open()? } else { store_engine(store, http.origin(u))? }
+    match try exchange_open(move engine, req, u, config, total) {
+        .Ok(opened) => move opened
+        .Err(.Stale { .. }) => {
+            limit_check(total)?
+            exchange_open(engine_open()?, req, u, config, total)?
+        }
+        .Err(f) => fail f
+    }
+}
