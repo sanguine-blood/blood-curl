@@ -336,11 +336,21 @@ static void check_setup(void) {
     bc_socket_close(e, fd);
     expect("a transfer without another address does", told_of_flood(t, CURLE_SSL_CONNECT_ERROR));
     t->fault = BC_FAULT_MEMORY;
+    strcpy(t->refused, "127.0.0.1");
     fd = flooded();
     bc_socket_opened(e, fd, t);
     connected(t, fd);
-    expect("a connection makes up for one that there was no memory for", t->fault == BC_FAULT_NONE);
+    expect("a connection makes up for one that there was no memory for", t->fault == BC_FAULT_NONE && !t->refused[0]);
     bc_socket_close(e, fd);
+
+    /* A setup-phase flood leaves no dead entry behind once its transfer is gone. */
+    bc_transfer *doomed = started(e);
+    fd = flooded();
+    bc_socket_opened(e, fd, doomed);
+    lasts(e, fd, MB);
+    bc_socket_close(e, fd);
+    blood_curl_transfer_free(doomed);
+    expect("a cut setup connection is forgotten with its transfer", e->socket_count == 0);
 
     /* The transfer goes while its connection is being made, which others may wait for. */
     bc_transfer *guest = started(e);

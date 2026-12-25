@@ -50,8 +50,10 @@ priv fn flight_close(move f: Flight) needs { Native } {
 /// The final head, once it is here. `f.limit` moves on with the request.
 priv fn flight_head(mut f: Flight, config: Config) -> Option<Head> needs { Native } fails { Failure } {
     let p = transfer_look(f.transfer)
-    let connected = f.connecting && p.sent != 0
-    if connected { f.connecting = false }
+    if f.connecting && p.sent != 0 {
+        f.connecting = false
+        f.limit = limit_first(limit_in(f.headers_ms, .Header), f.total)
+    }
     if p.head != 0 {
         let raw = transfer_head(mut f.transfer, p.head_len)
         defer std.crypto.Wipe.wipe_in_place(mut raw)
@@ -66,7 +68,6 @@ priv fn flight_head(mut f: Flight, config: Config) -> Option<Head> needs { Nativ
         flight_excuse(f, p)?
         fail flight_failure(f, p, config)
     }
-    if connected { f.limit = limit_first(limit_in(f.headers_ms, .Header), f.total) }
     .None
 }
 
@@ -113,7 +114,9 @@ priv fn flight_body(mut f: Flight, max: u64) -> Option<http.ClientBodyChunk> nee
     if p.waiting == 0 && p.done != 0 {
         if flight_over(f) { return .Some(http.ClientBodyChunk { data: [], done: true }) }
         flight_excuse(f, p)?
-        fail failure_of(p, transfer_message(f.transfer), f.target)
+        let message = transfer_message(f.transfer)
+        defer std.text.zeroize(mut message)
+        fail failure_of(p, message, f.target)
     }
     if max == 0 { .Some(http.ClientBodyChunk { data: [], done: false }) } else { .None }
 }

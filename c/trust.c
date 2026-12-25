@@ -82,8 +82,7 @@ static CURLcode on_tls(CURL *easy, void *ctx, void *user) {
 }
 
 CURLcode blood_curl_transfer_shun_system(bc_transfer *t) {
-    const char *library = curl_version_info(CURLVERSION_NOW)->ssl_version;
-    if (!library || !strstr(library, "LibreSSL")) return CURLE_OK;
+    if (!strstr(blood_curl_version(), "LibreSSL")) return CURLE_OK;
     pthread_once(&found, find_functions);
     if (!tls.set_verify || !tls.get_error || !tls.set_error || !tls.error_text) return CURLE_NOT_BUILT_IN;
     return curl_easy_setopt(t->easy, CURLOPT_SSL_CTX_FUNCTION, on_tls);

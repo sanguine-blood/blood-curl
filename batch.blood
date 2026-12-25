@@ -17,8 +17,8 @@ priv linear struct Batch {
 /// What is known of a server. The first request to it goes ahead of the others, because its connection shows whether they can use the same one.
 @derive(Copy)
 priv struct Server {
-    /// How long they wait for that at most: a quarter of the shortest time that one of them has to connect, but no more than a second.
-    head_start_ms: u64 = 1000
+    /// The earliest `connect_ms` or `total_ms` deadline among the requests to this server, or `u64.MAX` if none has one.
+    earliest_ns: u64 = std.u64.MAX
     /// How many may go ahead, one after the other, before one has a connection.
     leads: u64 = 2
     /// Until when the others wait, or 0.
@@ -97,7 +97,7 @@ priv fn batch_run(mut b: Batch, config: Config, reqs: [http.ClientRequest]) -> V
 /// Fills in `out`.
 priv fn batch_drive(mut b: Batch, config: Config, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) needs { Native, std.sys.Poll } fails { Failure } {
     let queue = batch_queue(config, reqs, mut out)
-    b.servers = batch_servers(queue, reqs)
+    b.servers = batch_servers(queue, reqs, b.started_ns)
     let next: u64 = 0
     loop {
         for i in next..queue.len() {
@@ -135,30 +135,37 @@ priv fn batch_queue(config: Config, reqs: [http.ClientRequest], mut out: Vec<Opt
 }
 
 /// A server for each place in `queue`, of which the first request to each server uses its own.
-priv fn batch_servers(queue: Vec<Queued>, reqs: [http.ClientRequest]) -> Vec<Server> {
+priv fn batch_servers(queue: Vec<Queued>, reqs: [http.ClientRequest], started_ns: u64) -> Vec<Server> {
     let servers = [Server {} for _ in queue]
     for q in queue {
-        let connect = reqs[q.at].timeout.connect_ms
-        if q.server is .Some(s) && connect > 0 { servers[s].head_start_ms = std.num.min(servers[s].head_start_ms, connect / 4) }
+        if q.server is .Some(s) {
+            let t = reqs[q.at].timeout
+            let first = limit_first(limit_after(started_ns, t.connect_ms, .Connect), limit_after(started_ns, t.total_ms, .Total))
+            if first is .Some(l) { servers[s].earliest_ns = std.num.min(servers[s].earliest_ns, l.at_ns) }
+        }
     }
     servers
 }
 
-/// Sends `req`, on a new connection if `fresh`. The time to connect and the total count from the start of the batch.
+/// How long the other requests to `s` wait for its lead at most: a quarter of the time left to the earliest deadline, up to a second.
+priv fn server_head_start_ns(s: Server, now_ns: u64) -> u64 { std.num.min(1_000_000_000, s.earliest_ns.saturating_sub(now_ns) / 4) }
+
+/// Sends `req`, on a new connection if `fresh`. The time to connect and the total count from the start of the batch, except that a retry on a stale connection gets a fresh connect limit.
 priv fn batch_start(mut b: Batch, at: u64, req: http.ClientRequest, target: http.Url, config: Config, fresh: bool, server: Option<u64> = .None) needs { Native } fails { Failure } {
-    let connect = limit_after(b.started_ns, req.timeout.connect_ms, .Connect)
+    let connect = if fresh { limit_in(req.timeout.connect_ms, .Connect) } else { limit_after(b.started_ns, req.timeout.connect_ms, .Connect) }
     let total = limit_after(b.started_ns, req.timeout.total_ms, .Total)
     limit_check(limit_first(connect, total))?
     let flight = flight_new(req, target, config, connect, total)?
     errdefer flight_close(move flight)
     if fresh { transfer_number(mut flight.transfer, c"FRESH_CONNECT", 1)? }
     // Requests that find the connection full share the next one. With a server that turns out to speak HTTP/1.1, libcurl 8.18 would have them all wait for the whole answer to the first.
-    if server is .Some(s) && b.servers[s].shares { transfer_number(mut flight.transfer, c"PIPEWAIT", 1)? }
+    if !fresh && server is .Some(s) && b.servers[s].shares { transfer_number(mut flight.transfer, c"PIPEWAIT", 1)? }
     transfer_start(mut flight.transfer, mut b.engine)?
     b.live.push_linear(Member { at, server, flight, headed: false, headers: http.ClientHeaders.new(), body: [] })
-    if server is .Some(s) && b.servers[s].leads > 0 {
+    if !fresh && server is .Some(s) && b.servers[s].leads > 0 {
         b.servers[s].leads -= 1
-        b.servers[s].until_ns = std.sync.wait_clock_ns() + b.servers[s].head_start_ms * 1_000_000
+        let now = std.sync.wait_clock_ns()
+        b.servers[s].until_ns = now + server_head_start_ns(b.servers[s], now)
     }
 }
 
@@ -184,9 +191,10 @@ priv fn batch_collect(mut b: Batch, config: Config, reqs: [http.ClientRequest], 
                 b.held -= m.body.len()
                 if f is .Stale {
                     let target = m.flight.target.clone()
+                    let server = m.server
                     member_close(move m)
                     // It cannot come back stale, since only a connection that was used before can be.
-                    if (try batch_start(mut b, at, req, target, config, true)) is .Err(e) { out[at] = failed(req, move e) }
+                    if (try batch_start(mut b, at, req, target, config, true, server)) is .Err(e) { out[at] = failed(req, move e) }
                 } else {
                     // The caller has not seen the head.
                     out[at] = .Some(.Err(failure_error(move f, req.method, req.url, m.flight.status, m.headers)))
@@ -234,7 +242,7 @@ priv fn member_step(mut m: Member, req: http.ClientRequest, config: Config, mut 
         let .Some(chunk) = move found else { break }
         let http.ClientBodyChunk { data, done } = move chunk
         defer std.crypto.Wipe.wipe_in_place(mut data)
-        body_reserve(mut m.body, data.len())
+        if data.len() <= req.max_response_bytes.saturating_sub(m.body.len()) && data.len() <= http.CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES.saturating_sub(held) { body_reserve(mut m.body, data.len()) }
         try { http.client_batch_append(req, m.flight.status, m.headers, others, mut m.body, data)? } catch { error => fail .Whole { error } }
         held += data.len()
         if done { return true }

@@ -16,10 +16,14 @@ priv fn answer(script: Vec<Act>) -> (u16, Vec<str>, Vec<u8>) needs { http.Client
 
 test "headers keep their order, repeats, empty values and folded lines" {
     provide { Machine, ClientWith(local()) } {
-        let head = "HTTP/1.1 200 Fine\r\nX-Empty:\r\nX-Twice: 1\r\nX-Pad: \t in the middle \t\r\nx-twice: 2\r\nX-Fold: one\r\n two\r\n \r\n\t three \r\nX-Colon: a:b: c\r\nContent-Length: 0\r\n\r\n"
+        let head = "HTTP/1.1 200 Fine\r\nX-Empty:\r\nX-Empty-Fold:\r\n folded\r\nX-Twice: 1\r\nX-Pad: \t in the middle \t\r\nx-twice: 2\r\nX-Fold: one\r\n two\r\n \r\n\t three \r\nX-Colon: a:b: c\r\nContent-Length: 0\r\n\r\n"
         let (status, lines, body) = answer([send(head)])?
         assert status == 200 && body.is_empty()
-        assert lines == ["X-Empty: ", "X-Twice: 1", "X-Pad: in the middle", "x-twice: 2", "X-Fold: one two three", "X-Colon: a:b: c", "Content-Length: 0"]
+        assert lines == ["X-Empty: ", "X-Empty-Fold: folded", "X-Twice: 1", "X-Pad: in the middle", "x-twice: 2", "X-Fold: one two three", "X-Colon: a:b: c", "Content-Length: 0"]
+        // A bare carriage return before CRLF is malformed.
+        with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nX: a\r\r\nContent-Length: 2\r\n\r\nhi"), .Drain]]) { lb =>
+            assert (try http.Client.execute(http.ClientRequest.get(lb.url("/")))) is .Err(.Response { kind: .Malformed { .. }, .. })
+        }?
     }
 }
 

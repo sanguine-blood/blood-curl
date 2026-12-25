@@ -102,6 +102,22 @@ test "a body that is already here is not read once the scope is cancelled or the
             x.flight.total = .Some(Limit { at_ns: 1, phase: .Total })
             assert (try exchange_read(mut x, 10)) is .Err(.Request { kind: .Timeout { phase: .Total } })
         }?
+        // Cancelling a read of an unread buffered body fails the handle for good.
+        let store = store_new(local())
+        defer store_close(move store)
+        with_loopback([answers(1)]) { lb =>
+            let x = start(http.parse_url(lb.url("/"))?)?
+            let _ = try fill(mut x, 2)
+            let handle = store_add(store, move x)
+            defer store_drop(store, move handle) ?? ()
+            let first = scope {
+                std.tasks.scope_token().cancel()
+                try store_read(store, handle, 10)
+            }
+            let second = try store_read(store, handle, 10)
+            assert first is .Err(a) && kind_of(a) == "RequestError.Cancelled"
+            assert second is .Err(b) && kind_of(b) == "RequestError.Cancelled"
+        }?
     }
 }
 

@@ -87,7 +87,10 @@ static bool look(bc_engine *e) {
         bc_socket *s = &e->sockets[i];
         if (s->cut) continue;
         uint64_t read = bytes_read(s->fd);
-        if (!s->up && read > SETUP_MAX) cut_off(s);
+        if (!s->up && read > SETUP_MAX) {
+            cut_off(s);
+            continue;
+        }
         if (read > s->read + most) {
             most = read - s->read;
             loudest = s;
@@ -108,7 +111,7 @@ static void tick(void) {
 #ifdef __APPLE__
     pthread_cond_timedwait_relative_np(&wake, &lock, &(struct timespec){.tv_nsec = TICK_NS});
 #else
-    struct timespec end;
+    struct timespec end = {0};
     clock_gettime(CLOCK_MONOTONIC, &end);
     end.tv_nsec += TICK_NS;
     if (end.tv_nsec >= 1000000000) {
@@ -147,25 +150,34 @@ static void after_fork_in_child(void) {
 __attribute__((constructor)) static void mind_forks(void) { pthread_atfork(before_fork, after_fork, after_fork_in_child); }
 
 bool bc_thread_start(pthread_t *out, void *(*run)(void *), void *user) {
-    sigset_t all, old;
-    sigfillset(&all);
-    pthread_sigmask(SIG_SETMASK, &all, &old);
-    int rc = pthread_create(out, NULL, run, user);
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    return rc == 0 && pthread_detach(*out) == 0;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    int rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (rc == 0) {
+        sigset_t all, old;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);
+        rc = pthread_create(out, &attr, run, user);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
+    pthread_attr_destroy(&attr);
+    return rc == 0;
 }
 
 bool bc_watch_start(void) {
     pthread_mutex_lock(&lock);
     if (!running) {
         pthread_condattr_t how;
-        pthread_condattr_init(&how);
+        if (pthread_condattr_init(&how) == 0) {
 #ifndef __APPLE__
-        pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
+            pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
 #endif
-        pthread_cond_init(&wake, &how);
-        pthread_condattr_destroy(&how);
-        running = bc_thread_start(&thread, watch, NULL);
+            if (pthread_cond_init(&wake, &how) == 0) {
+                running = bc_thread_start(&thread, watch, NULL);
+                if (!running) pthread_cond_destroy(&wake);
+            }
+            pthread_condattr_destroy(&how);
+        }
     }
     bool now = running;
     pthread_mutex_unlock(&lock);
@@ -231,15 +243,33 @@ void bc_socket_up(bc_engine *e, const bc_transfer *t, int port) {
         }
         if (s->up) continue;
         /* If the transfer that opened the connection has been given up, the port tells whether it is this one. While that is there, the port says too little, since a connection to another server can have the same. It is in the same place for both kinds of address. */
-        struct sockaddr_in6 here = {0};
-        socklen_t size = sizeof here;
-        getsockname(s->fd, (struct sockaddr *)&here, &size);
-        if (s->opener ? s->opener != t : ntohs(here.sin6_port) != port) continue;
+        if (s->opener) {
+            if (s->opener != t) continue;
+        } else {
+            if (s->fd < 0) continue;
+            struct sockaddr_in6 here = {0};
+            socklen_t size = sizeof here;
+            if (getsockname(s->fd, (struct sockaddr *)&here, &size) != 0 || ntohs(here.sin6_port) != port) continue;
+        }
         s->opener = NULL;
         /* What was cut off when the transfer tried another address does not matter any more. */
-        if (s->fd < 0) continue;
+        if (s->fd < 0) {
+            *s = e->sockets[--e->socket_count];
+            continue;
+        }
         s->up = true;
         memcpy(s->ends, t->ends, sizeof s->ends);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+void bc_socket_forget(bc_engine *e, const bc_transfer *t) {
+    pthread_mutex_lock(&lock);
+    for (size_t i = e->socket_count; i-- > 0;) {
+        bc_socket *s = &e->sockets[i];
+        if (s->opener != t) continue;
+        if (s->fd < 0) *s = e->sockets[--e->socket_count];
+        else s->opener = NULL;
     }
     pthread_mutex_unlock(&lock);
 }
@@ -250,8 +280,8 @@ int bc_socket_close(void *user, curl_socket_t fd) {
     for (size_t i = 0; i < e->socket_count; i++) {
         bc_socket *s = &e->sockets[i];
         if (s->fd != fd) continue;
-        /* One that was cut off stays, for the transfers that are yet to hear of it. */
-        if (s->cut) s->fd = -1;
+        /* One that was cut off stays while a transfer can still ask about it. */
+        if (s->cut && (s->up || s->opener)) s->fd = -1;
         else *s = e->sockets[--e->socket_count];
         break;
     }

@@ -37,6 +37,8 @@ size_t bc_buffer_take(bc_buffer *b, uint8_t *out, size_t cap);
 /* Forgets the content but keeps the memory. */
 void bc_buffer_reset(bc_buffer *b);
 void bc_buffer_free(bc_buffer *b);
+/* Zeroes `n` bytes in a way the compiler may not drop. */
+void bc_wipe(void *p, size_t n);
 /* Zeroes `n` bytes in a way the compiler may not drop, then frees them. */
 void bc_wipe_free(void *p, size_t n);
 /* Copies `text` with a NUL behind it. Refuses text that has a NUL inside, which curl would cut short. */
@@ -133,6 +135,8 @@ void bc_watch_leave(bc_engine *e);
 bool bc_socket_opened(bc_engine *e, curl_socket_t fd, bc_transfer *opener);
 /* `t` can send its request, on the connection from `port`. */
 void bc_socket_up(bc_engine *e, const bc_transfer *t, int port);
+/* `t` is being freed. Clears its opener pointer, and drops any cut setup socket already closed. */
+void bc_socket_forget(bc_engine *e, const bc_transfer *t);
 /* CURLOPT_CLOSESOCKETFUNCTION, with the engine as its data. */
 int bc_socket_close(void *user, curl_socket_t fd);
 /* Cuts off the connection that `t` is on, or is making. */

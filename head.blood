@@ -22,15 +22,16 @@ priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
     defer std.crypto.Wipe.wipe_in_place(mut value)
     while at < raw.len() {
         let end = std.bytes.find_byte(raw, at, raw.len(), '\n')
-        let last = raw[at..end].is_empty() || raw[at..end] == b"\r"
-        let line = trim(raw[at..end])
+        let row = strip_cr(raw[at..end])
+        let last = row.is_empty()
+        let line = trim_ows(row)
         let folded = raw[at] == ' ' || raw[at] == '\t'
         // Any line that starts like this is the last for libcurl, whatever else is in it.
         let garbled = raw[at] == '\r' && !last
         at = end + 1
         if folded && !name.is_empty() {
             if !line.is_empty() {
-                value.push(' ')
+                if !value.is_empty() { value.push(' ') }
                 value.push_bytes(line)
             }
             continue
@@ -42,7 +43,7 @@ priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
         name = std.text.from_utf8_lossy(line[0..colon])
         if name.is_empty() { fail .Malformed { detail: "a response header line has no name or no colon" } }
         value.clear()
-        value.push_bytes(trim(line[colon + 1..line.len()]))
+        value.push_bytes(trim_ows(line[colon + 1..line.len()]))
     }
     let framing = head_framing(if raw[0..8] == b"HTTP/1.0" { "HTTP/1.0" } else { "HTTP/1.1" }, status, headers, method)?
     Head { status, headers, bodyless: framing is .Empty, open_ended: framing is .UntilClose }
@@ -63,14 +64,15 @@ priv fn head_framing(version: str, status: u16, headers: http.ClientHeaders, met
 }
 
 /// The status in `line`, if it is a status line such as `HTTP/1.1 200 OK`. libcurl lets other versions and longer numbers pass.
-priv fn head_status(line: [u8]) -> Option<u16> {
+priv fn head_status(raw: [u8]) -> Option<u16> {
+    let line = strip_cr(raw)
     let gap = std.bytes.find_byte(line, 0, line.len(), ' ')
     if line.len() < gap + 4 { return .None }
     let version = line[0..gap]
     let reason = line[gap + 4..line.len()]
-    if !reason.is_empty() && reason[0] != ' ' && reason[0] != '\r' { return .None }
+    if !reason.is_empty() && reason[0] != ' ' { return .None }
     // The line for HTTP/2 is one that libcurl makes up, without a reason. With one it comes from a server that speaks HTTP/1.1.
-    if !(version == b"HTTP/1.1" || version == b"HTTP/1.0" || version == b"HTTP/2" && trim(reason).is_empty()) { return .None }
+    if !(version == b"HTTP/1.1" || version == b"HTTP/1.0" || version == b"HTTP/2" && trim_ows(reason).is_empty()) { return .None }
     let status: u16 = 0
     for digit in line[gap + 1..gap + 4] {
         if digit < '0' || digit > '9' { return .None }
@@ -85,6 +87,18 @@ priv fn head_add(mut headers: http.ClientHeaders, name: str, value: [u8]) fails 
 
 /// Overwrites the values. `http` has no other way to do this from outside.
 priv fn headers_wipe(mut headers: http.ClientHeaders) { http.internal.zeroize_client_headers(mut headers) }
+
+/// `bytes` without at most one trailing `\r`.
+priv fn strip_cr(bytes: [u8]) -> [u8] { if !bytes.is_empty() && bytes[bytes.len() - 1] == '\r' { bytes[0..bytes.len() - 1] } else { bytes } }
+
+/// `bytes` without optional HTTP whitespace around it.
+priv fn trim_ows(bytes: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = bytes.len()
+    while from < to && (bytes[from] == ' ' || bytes[from] == '\t') { from += 1 }
+    while to > from && (bytes[to - 1] == ' ' || bytes[to - 1] == '\t') { to -= 1 }
+    bytes[from..to]
+}
 
 /// `bytes` without the whitespace and line ending around it.
 priv fn trim(bytes: [u8]) -> [u8] {

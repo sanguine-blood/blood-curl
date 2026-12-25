@@ -72,4 +72,8 @@ priv fn transfer_read(mut t: Transfer, max: u64) -> Vec<u8> needs { Native } {
 }
 
 /// What curl says about how the transfer ended. It can quote a proxy's password, which [[failure_of]] sees to.
-priv fn transfer_message(t: Transfer) -> str needs { Native } { outside(Native.transfer_error(t.raw).to_str() ?? "unreadable message") }
+priv fn transfer_message(t: Transfer) -> str needs { Native } {
+    let raw = Native.transfer_error(t.raw).to_str() ?? "unreadable message"
+    defer std.text.zeroize(mut raw)
+    outside(raw)
+}
