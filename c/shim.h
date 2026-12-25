@@ -134,7 +134,7 @@ void bc_watch_leave(bc_engine *e);
 /* Adds to the engine's sockets, or returns false when memory runs out. */
 bool bc_socket_opened(bc_engine *e, curl_socket_t fd, bc_transfer *opener);
 /* `t` can send its request, on the connection from `port`. */
-void bc_socket_up(bc_engine *e, const bc_transfer *t, int port);
+void bc_socket_up(bc_engine *e, const bc_transfer *t, const char *local_ip, int local_port, const char *remote_ip, int remote_port);
 /* `t` is being freed. Clears its opener pointer, and drops any cut setup socket already closed. */
 void bc_socket_forget(bc_engine *e, const bc_transfer *t);
 /* CURLOPT_CLOSESOCKETFUNCTION, with the engine as its data. */

@@ -51,12 +51,24 @@ priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
 
 /// Where the body of a response ends. Refuses a head that is not clear about it, which `http.ClientFetch` does too. libcurl makes the best of it, and what that is depends on the release.
 priv fn head_framing(version: str, status: u16, headers: http.ClientHeaders, method: http.Method) -> http.BodyFraming fails { Failure } {
-    let text = "$version $status \r\n"
+    let head_line = "$version $status \r\n"
+    let size = head_line.len() + 2
     for h in headers.entries() {
-        if h.name.eq_ignore_ascii_case("Content-Length") || h.name.eq_ignore_ascii_case("Transfer-Encoding") { text.push("${h.name}: ${std.text.from_utf8_lossy(h.value.view_of())}\r\n") }
+        if h.name.eq_ignore_ascii_case("Content-Length") || h.name.eq_ignore_ascii_case("Transfer-Encoding") { size += h.name.len() + h.value.view_of().len() + 4 }
     }
-    text.push("\r\n")
-    if (try http.parse_reply_head_span(std.bytes.of_str(text), method is .Head)) is .Ok(span) {
+    let buf: Vec<u8> = Vec.with_capacity(size)
+    defer std.crypto.Wipe.wipe_in_place(mut buf)
+    buf.push_bytes(std.bytes.of_str(head_line))
+    for h in headers.entries() {
+        if h.name.eq_ignore_ascii_case("Content-Length") || h.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            buf.push_bytes(std.bytes.of_str(h.name))
+            buf.push_bytes(b": ")
+            buf.push_bytes(h.value.view_of())
+            buf.push_bytes(b"\r\n")
+        }
+    }
+    buf.push_bytes(b"\r\n")
+    if (try http.parse_reply_head_span(buf.view_of(), method is .Head)) is .Ok(span) {
         // libcurl counts bytes in an `i64` and forgets about a length that does not fit.
         if !(span.framing is .Sized { len } && len > std.i64.MAX.to_u64()) { return span.framing }
     }

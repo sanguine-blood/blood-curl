@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -30,10 +31,28 @@ typedef struct {
     atomic_long asked;
     long fail_at, fail_from; /* 0 for never */
 } supply;
-static supply memory, watches;
+static supply memory, watches, cloexec;
+static atomic_bool eintr_once;
 static bool scarce(supply *s) {
     long nth = ++s->asked;
     return nth == s->fail_at || (s->fail_from > 0 && nth >= s->fail_from);
+}
+static int scarce_fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    int arg = va_arg(ap, int);
+    va_end(ap);
+    if (cmd == F_SETFD) {
+        if (atomic_exchange(&eintr_once, false)) {
+            errno = EINTR;
+            return -1;
+        }
+        if (scarce(&cloexec)) {
+            errno = EBADF;
+            return -1;
+        }
+    }
+    return fcntl(fd, cmd, arg);
 }
 static void *scarce_malloc(size_t n) { return scarce(&memory) ? NULL : malloc(n); }
 static void *scarce_calloc(size_t count, size_t n) { return scarce(&memory) ? NULL : calloc(count, n); }
@@ -60,7 +79,9 @@ static int scarce_epoll_ctl(int q, int what, int fd, struct epoll_event *e) { re
 #define calloc scarce_calloc
 #define realloc scarce_realloc
 #define strdup scarce_strdup
+#define fcntl scarce_fcntl
 #include "../c/dial.c"
+#undef fcntl
 #include "../c/engine.c"
 #include "../c/memory.c"
 #include "../c/transfer.c"
@@ -222,7 +243,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "serve") == 0) return serve();
     if (argc == 2 && strcmp(argv[1], "version") == 0) return printf("%u\n", curl_version_info(CURLVERSION_NOW)->version_num) < 0;
     if (argc < 4) return 2;
-    supply *short_of = strcmp(argv[2], "memory") == 0 ? &memory : strcmp(argv[2], "watches") == 0 ? &watches : NULL;
+    supply *short_of = strcmp(argv[2], "memory") == 0 ? &memory : strcmp(argv[2], "watches") == 0 ? &watches : strcmp(argv[2], "cloexec") == 0 ? &cloexec : NULL;
     long n = atol(argv[3]);
     alarm(60);
     char url[64];
@@ -238,14 +259,16 @@ int main(int argc, char **argv) {
     for (int fd = 0; fd < 256; fd++) inherited[fd] = fcntl(fd, F_GETFD) >= 0;
     /* The second time, curl is running already. */
     for (int round = 0; round < 2; round++) {
-        memory.asked = watches.asked = 0;
+        memory.asked = watches.asked = cloexec.asked = 0;
+        eintr_once = short_of == &cloexec && n == 0;
         setrlimit(RLIMIT_NOFILE, &few);
         if (short_of && argc > 4) short_of->fail_from = n;
         else if (short_of) short_of->fail_at = n;
         worked = requests(url, inherited);
         if (round == 0) needed = short_of ? short_of->asked : 0;
 
-        memory.fail_at = memory.fail_from = watches.fail_at = watches.fail_from = 0;
+        memory.fail_at = memory.fail_from = watches.fail_at = watches.fail_from = cloexec.fail_at = cloexec.fail_from = 0;
+        eintr_once = false;
         setrlimit(RLIMIT_NOFILE, &usual);
         /* What a library opens for good, it has opened in the first round. A thread that curl started for a lookup can take a moment to close its own. */
         for (int wait = 0; round > 0 && descriptors(inherited, -1) > before; wait++) {

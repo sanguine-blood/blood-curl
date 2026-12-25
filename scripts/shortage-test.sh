@@ -34,6 +34,7 @@ every() { # KIND LEAST: a shortage at each point where the requests need it, and
 }
 every memory 100 >"$work/cases"
 every watches 5 >>"$work/cases"
+if [ "$(uname -s)" = Darwin ]; then every cloexec 1 >>"$work/cases"; fi
 for ((n = 3; n < 24; n++)); do echo "descriptors $n"; done >>"$work/cases"
 # shellcheck disable=SC2016 # the inner shell expands them
 xargs -P 8 -L 1 bash -c 'out=$("$@" 2>&1) || printf "FAIL: %s\n%s\n" "$*" "$out"' _ "$work/shortage" "$port" <"$work/cases" >"$work/failures"

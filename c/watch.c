@@ -17,15 +17,19 @@
 #define TICK_NS 25000000
 /* What a connection may send before it can carry a request, however long that takes. Certificates fit in easily, and so does the head of a proxy's answer, which curl reads byte by byte and ends after 300 KB. */
 #define SETUP_MAX (512 * 1024)
-/* How long a call may keep a processor busy if less than one byte in so many that it reads is handed on. The smallest frame of HTTP/2 in a record of its own has one in 32. */
+/* How long a call may keep a processor busy if less than one byte in so many that it reads is handed on. A one-byte HTTP/2 DATA frame with maximum padding (255 bytes) in a TLS 1.3 record of its own takes 288 wire bytes. */
 #define SILENT_NS INT64_C(2000000000)
-#define SILENT_SHARE 100
+#define SILENT_SHARE 512
 /* Releases 8.1 to 8.6 read a connection with HTTP/2 until they have all of the answer that they are after, or 10 MB of it, and keep as much of each other one meanwhile. For a hundred of these a fast processor can need almost two seconds, and a slow one ten times as long. */
 #define SILENT_HOARD_NS INT64_C(20000000000)
 
 /* For what follows and for the parts of an engine that shim.h says so about. Whoever holds it takes no other lock and calls nothing of curl's. */
+struct cond_slot {
+    pthread_cond_t cond;
+    struct cond_slot *old;
+};
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t wake;
+static struct cond_slot *wake, *old_wakes;
 static bc_engine *engines;
 static pthread_t thread;
 static bool running, asleep;
@@ -97,7 +101,7 @@ static bool look(bc_engine *e) {
         }
         if (begins || due) s->read = read;
     }
-    if (due && most > SETUP_MAX && (heard - e->seen_heard) * SILENT_SHARE < most) cut_off(loudest);
+    if (due && most > SETUP_MAX && heard - e->seen_heard < most / SILENT_SHARE) cut_off(loudest);
     if (begins || due) {
         e->seen_call = e->calls;
         e->seen_heard = heard;
@@ -109,7 +113,7 @@ static bool look(bc_engine *e) {
 /* Waits for `wake`, but not for long. */
 static void tick(void) {
 #ifdef __APPLE__
-    pthread_cond_timedwait_relative_np(&wake, &lock, &(struct timespec){.tv_nsec = TICK_NS});
+    pthread_cond_timedwait_relative_np(&wake->cond, &lock, &(struct timespec){.tv_nsec = TICK_NS});
 #else
     struct timespec end = {0};
     clock_gettime(CLOCK_MONOTONIC, &end);
@@ -118,7 +122,7 @@ static void tick(void) {
         end.tv_nsec -= 1000000000;
         end.tv_sec++;
     }
-    pthread_cond_timedwait(&wake, &lock, &end);
+    pthread_cond_timedwait(&wake->cond, &lock, &end);
 #endif
 }
 
@@ -130,7 +134,7 @@ static void *watch(void *unused) {
         for (bc_engine *e = engines; e; e = e->next) busy = look(e) || busy;
         /* Whoever makes the next call wakes it, which is no more than once in a tick. */
         asleep = !busy;
-        while (asleep) pthread_cond_wait(&wake, &lock);
+        while (asleep) pthread_cond_wait(&wake->cond, &lock);
         tick();
     }
 }
@@ -139,9 +143,14 @@ static void before_fork(void) { pthread_mutex_lock(&lock); }
 
 static void after_fork(void) { pthread_mutex_unlock(&lock); }
 
-/* Only the thread that forked goes on in the child, and that one was not in a call. Its next transfer starts a thread again. A child that comes about while another thread is starting curl cannot use it. A fork that waited for the end of that would hang on macOS, whose curl registers handlers of its own then. */
+/* Only the thread that forked goes on in the child, and that one was not in a call. Its next transfer starts a thread again with a fresh condition variable, since the parent's may have had a waiter. A child that comes about while another thread is starting curl cannot use it. A fork that waited for the end of that would hang on macOS, whose curl registers handlers of its own then. */
 static void after_fork_in_child(void) {
     running = asleep = false;
+    if (wake) {
+        wake->old = old_wakes;
+        old_wakes = wake;
+        wake = NULL;
+    }
     for (bc_engine *e = engines; e; e = e->next) e->calls += e->calls % 2;
     after_fork();
 }
@@ -167,16 +176,28 @@ bool bc_thread_start(pthread_t *out, void *(*run)(void *), void *user) {
 bool bc_watch_start(void) {
     pthread_mutex_lock(&lock);
     if (!running) {
-        pthread_condattr_t how;
-        if (pthread_condattr_init(&how) == 0) {
+        struct cond_slot *slot = calloc(1, sizeof *slot);
+        if (slot) {
+            pthread_condattr_t how;
+            if (pthread_condattr_init(&how) == 0) {
 #ifndef __APPLE__
-            pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
+                pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
 #endif
-            if (pthread_cond_init(&wake, &how) == 0) {
-                running = bc_thread_start(&thread, watch, NULL);
-                if (!running) pthread_cond_destroy(&wake);
+                if (pthread_cond_init(&slot->cond, &how) == 0) {
+                    wake = slot;
+                    running = bc_thread_start(&thread, watch, NULL);
+                    if (!running) {
+                        pthread_cond_destroy(&slot->cond);
+                        wake = NULL;
+                        free(slot);
+                    }
+                } else {
+                    free(slot);
+                }
+                pthread_condattr_destroy(&how);
+            } else {
+                free(slot);
             }
-            pthread_condattr_destroy(&how);
         }
     }
     bool now = running;
@@ -204,9 +225,10 @@ void bc_watch_enter(bc_engine *e) {
     e->calls = (e->calls + 1) | 1;
     e->caller = pthread_self();
     bool sleeper = asleep;
+    pthread_cond_t *cond = wake ? &wake->cond : NULL;
     asleep = false;
     pthread_mutex_unlock(&lock);
-    if (sleeper) pthread_cond_signal(&wake);
+    if (sleeper && cond) pthread_cond_signal(cond);
 }
 
 void bc_watch_leave(bc_engine *e) {
@@ -232,7 +254,21 @@ bool bc_socket_opened(bc_engine *e, curl_socket_t fd, bc_transfer *opener) {
     return room;
 }
 
-void bc_socket_up(bc_engine *e, const bc_transfer *t, int port) {
+static bool addr_matches(const struct sockaddr *sa, const char *ip, int port) {
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *in = (const void *)sa;
+        struct in_addr want;
+        return ntohs(in->sin_port) == port && inet_pton(AF_INET, ip, &want) == 1 && memcmp(&in->sin_addr, &want, sizeof want) == 0;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *in = (const void *)sa;
+        struct in6_addr want;
+        return ntohs(in->sin6_port) == port && inet_pton(AF_INET6, ip, &want) == 1 && memcmp(&in->sin6_addr, &want, sizeof want) == 0;
+    }
+    return false;
+}
+
+void bc_socket_up(bc_engine *e, const bc_transfer *t, const char *local_ip, int local_port, const char *remote_ip, int remote_port) {
     pthread_mutex_lock(&lock);
     for (size_t i = e->socket_count; i-- > 0;) {
         bc_socket *s = &e->sockets[i];
@@ -242,14 +278,16 @@ void bc_socket_up(bc_engine *e, const bc_transfer *t, int port) {
             continue;
         }
         if (s->up) continue;
-        /* If the transfer that opened the connection has been given up, the port tells whether it is this one. While that is there, the port says too little, since a connection to another server can have the same. It is in the same place for both kinds of address. */
+        /* If the transfer that opened the connection has been given up, both ends tell whether it is this one. While that is there, `opener` names it directly. */
         if (s->opener) {
             if (s->opener != t) continue;
         } else {
             if (s->fd < 0) continue;
-            struct sockaddr_in6 here = {0};
-            socklen_t size = sizeof here;
-            if (getsockname(s->fd, (struct sockaddr *)&here, &size) != 0 || ntohs(here.sin6_port) != port) continue;
+            struct sockaddr_storage here = {0}, there = {0};
+            socklen_t hl = sizeof here, tl = sizeof there;
+            if (getsockname(s->fd, (struct sockaddr *)&here, &hl) != 0 || getpeername(s->fd, (struct sockaddr *)&there, &tl) != 0 ||
+                !addr_matches((struct sockaddr *)&here, local_ip, local_port) || !addr_matches((struct sockaddr *)&there, remote_ip, remote_port))
+                continue;
         }
         s->opener = NULL;
         /* What was cut off when the transfer tried another address does not matter any more. */

@@ -86,19 +86,68 @@ priv fn proxy_for(p: Proxy, u: http.Url) -> Option<view str> from { p } {
     }
 }
 
+/// Matches `text[0..end]` against [[SCHEMES]] without allocating a copy of `text`, so a secret written in the scheme position is never copied.
+priv fn match_scheme(text: view str, end: u64) -> Option<str> {
+    let bytes: [u8] = text
+    for known in SCHEMES {
+        let want: [u8] = known
+        if end != want.len() { continue }
+        let same = for i in 0..end {
+            let b = bytes[i]
+            let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if lower != want[i] { break false }
+        } else {
+            true
+        }
+        if same { return .Some(known.clone()) }
+    }
+    .None
+}
+
 /// Reads a proxy setting. The failure does not quote it, because it can hold a password in a place where nobody would look for one.
 priv fn route_parse(text: view str) -> Route from { text } fails { Failure } {
     let scheme_end = text.find("://") ?? 0
-    let scheme: str = if scheme_end == 0 { "http" } else { std.text.lower(text[0..scheme_end]) }
+    let scheme_opt: Option<str> = if scheme_end == 0 { .Some("http") } else { match_scheme(text, scheme_end) }
     let rest: view str = if scheme_end == 0 { text } else { text[scheme_end + 3..text.len()] }
     let authority: view str = if rest.ends_with("/") { rest[0..rest.len() - 1] } else { rest }
     let at = authority.rfind("@") ?? authority.len()
     let login: view str = if at == authority.len() { "" } else { authority[0..at] }
     let address: view str = if at == authority.len() { authority } else { authority[at + 1..authority.len()] }
-    if !SCHEMES[0..7].any({ known => known == scheme }) || authority.contains("/") || host_port(address) is .None && host_port("$address:1") is .None || has_control(login) {
-        fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" })
+    let .Some(scheme) = scheme_opt else { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
+    if authority.contains("/") || has_control(login) { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
+    let addr_copy: Vec<u8> = Vec.with_capacity(address.len() + 2)
+    defer std.crypto.Wipe.wipe_in_place(mut addr_copy)
+    addr_copy.push_bytes(address)
+    let ok = host_port_bytes(addr_copy)
+    if !ok {
+        addr_copy.push_bytes(":1")
+        if !host_port_bytes(addr_copy) { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
     }
     Route { scheme, login, address }
+}
+
+/// Whether `bytes` is a valid `host:port`, wiping the temporary string and any quoted copy in `FetchError` afterwards.
+priv fn host_port_bytes(bytes: [u8]) -> bool {
+    let s = std.text.from_utf8_lossy(bytes)
+    defer std.text.zeroize(mut s)
+    match try http.parse_upstream_target(s) {
+        .Ok(.Tcp { host, .. }) => {
+            let host = move host
+            std.text.zeroize(mut host)
+            true
+        }
+        .Err(.BadAddress { addr } | .UnsupportedAddress { addr }) => {
+            let addr = move addr
+            std.text.zeroize(mut addr)
+            false
+        }
+        .Err(.BadUrl { url }) => {
+            let url = move url
+            std.text.zeroize(mut url)
+            false
+        }
+        _ => false
+    }
 }
 
 /// The host and port that `s` consists of.

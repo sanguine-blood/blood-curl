@@ -36,10 +36,13 @@ static void look(void *p, bool goes) {
     busy = true;
     blocks++;
     /* Spelled out here and cleared again, so that it stands nowhere by itself. */
-    volatile char secret[LENGTH];
-    for (int i = 0; i < LENGTH; i++) secret[i] = "TFDSFUNBSL"[i] - 1;
+    volatile char secret[LENGTH], lower[LENGTH];
+    for (int i = 0; i < LENGTH; i++) {
+        secret[i] = "TFDSFUNBSL"[i] - 1;
+        lower[i] = secret[i] | 32;
+    }
     size_t n = usable_size(p);
-    if (memmem(p, n, (const char *)secret, LENGTH)) {
+    if (memmem(p, n, (const char *)secret, LENGTH) || memmem(p, n, (const char *)lower, LENGTH)) {
         if (++found > 1 && found < 5) {
             fprintf(stderr, "a secret in %zu bytes, freed here (names need --dev, and llvm-symbolizer on Linux):\n", n);
             print_callers(__builtin_frame_address(0));
@@ -47,7 +50,7 @@ static void look(void *p, bool goes) {
         /* Whoever gets this memory next would seem to have left it there. */
         if (goes) memset(p, 0, n);
     }
-    for (int i = 0; i < LENGTH; i++) secret[i] = 0;
+    for (int i = 0; i < LENGTH; i++) secret[i] = lower[i] = 0;
     busy = false;
 }
 
