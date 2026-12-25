@@ -225,7 +225,10 @@ void bc_socket_up(bc_engine *e, const bc_transfer *t, int port) {
     for (size_t i = e->socket_count; i-- > 0;) {
         bc_socket *s = &e->sockets[i];
         /* An earlier connection with the same ends that was cut off. */
-        if (s->up && s->fd < 0 && carries(s, t)) *s = e->sockets[--e->socket_count];
+        if (s->up && s->fd < 0 && carries(s, t)) {
+            *s = e->sockets[--e->socket_count];
+            continue;
+        }
         if (s->up) continue;
         /* If the transfer that opened the connection has been given up, the port tells whether it is this one. While that is there, the port says too little, since a connection to another server can have the same. It is in the same place for both kinds of address. */
         struct sockaddr_in6 here = {0};

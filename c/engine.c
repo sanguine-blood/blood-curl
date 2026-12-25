@@ -270,7 +270,7 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
     }
     /* libcurl 8.18 has OpenSSL read ahead. A request that is sent back can leave the answer to another inside, and no socket would tell of that. */
     for (size_t i = e->refused ? e->socket_count : 0; rc == CURLM_OK && i-- > 0;)
-        if (i < e->socket_count) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
+        if (i < e->socket_count && e->sockets[i].fd >= 0) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
     e->refused = false;
     collect_finished(e);
     bc_call_leave(&c);
