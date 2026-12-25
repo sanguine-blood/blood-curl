@@ -1,4 +1,5 @@
 /* Tests the parts of the shim that keep busy servers from holding up the others: the turns of c/engine.c and the thread in c/watch.c. They get connections of their own here, on which curl reads and writes nothing. Meant for the thread sanitizer. */
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdatomic.h>

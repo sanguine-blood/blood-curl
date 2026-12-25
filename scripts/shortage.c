@@ -37,6 +37,7 @@ static bool scarce(supply *s) {
     long nth = ++s->asked;
     return nth == s->fail_at || (s->fail_from > 0 && nth >= s->fail_from);
 }
+#ifndef SOCK_CLOEXEC
 static int scarce_fcntl(int fd, int cmd, ...) {
     va_list ap;
     va_start(ap, cmd);
@@ -54,6 +55,7 @@ static int scarce_fcntl(int fd, int cmd, ...) {
     }
     return fcntl(fd, cmd, arg);
 }
+#endif
 static void *scarce_malloc(size_t n) { return scarce(&memory) ? NULL : malloc(n); }
 static void *scarce_calloc(size_t count, size_t n) { return scarce(&memory) ? NULL : calloc(count, n); }
 static void *scarce_realloc(void *p, size_t n) { return scarce(&memory) ? NULL : realloc(p, n); }
@@ -79,7 +81,9 @@ static int scarce_epoll_ctl(int q, int what, int fd, struct epoll_event *e) { re
 #define calloc scarce_calloc
 #define realloc scarce_realloc
 #define strdup scarce_strdup
+#ifndef SOCK_CLOEXEC
 #define fcntl scarce_fcntl
+#endif
 #include "../c/dial.c"
 #undef fcntl
 #include "../c/engine.c"
