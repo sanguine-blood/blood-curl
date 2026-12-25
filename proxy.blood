@@ -173,7 +173,7 @@ priv fn is_ipv4_bytes(b: [u8]) -> bool {
         let start = i
         let val: u64 = 0
         while i < b.len() && b[i] != '.' {
-            if b[i] < '0' || b[i] > '9' { return false }
+            if b[i] < '0' || b[i] > '9' || i - start >= 3 { return false }
             val = val * 10 + (b[i] - '0').to_u64()
             i += 1
         }
@@ -187,43 +187,42 @@ priv fn is_ipv4_bytes(b: [u8]) -> bool {
     parts == 4
 }
 
+priv fn is_hex_group(part: [u8]) -> bool {
+    if part.is_empty() || part.len() > 4 { return false }
+    for c in part {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
 priv fn is_ipv6_bytes(b: [u8]) -> bool {
     if b.len() < 2 || b.len() > 45 { return false }
     let groups: u64 = 0
-    let compressed = false
-    let i: u64 = 0
-    if b[0] == ':' {
-        if b[1] != ':' { return false }
-        compressed = true
-        i = 2
-        if i == b.len() { return true }
-    }
+    let compressed = b[0] == ':'
+    if compressed && b[1] != ':' { return false }
+    let i: u64 = if compressed { 2 } else { 0 }
     while i < b.len() {
-        let start = i
-        while i < b.len() && b[i] != ':' { i += 1 }
-        let part = b[start..i]
-        if i == b.len() && std.bytes.find_byte(part, 0, part.len(), '.') < part.len() {
+        let end = std.bytes.find_byte(b, i, b.len(), ':')
+        let part = b[i..end]
+        if end == b.len() && std.bytes.find_byte(part, 0, part.len(), '.') < part.len() {
             if !is_ipv4_bytes(part) { return false }
             groups += 2
             break
         }
-        if part.is_empty() || part.len() > 4 { return false }
-        for c in part {
-            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
-        }
+        if !is_hex_group(part) { return false }
         groups += 1
-        if i == b.len() { break }
-        i += 1
+        if end == b.len() { break }
+        i = end + 1
         if i == b.len() { return false }
-        if b[i] == ':' {
-            if compressed { return false }
-            compressed = true
-            i += 1
-            if i == b.len() { break }
-        }
+        if b[i] != ':' { continue }
+        if compressed { return false }
+        compressed = true
+        i += 1
     }
     if compressed { groups < 8 } else { groups == 8 }
 }
+
+priv fn is_host_char(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' }
 
 priv fn is_hostname_bytes(b: [u8]) -> bool {
     let end = if b.len() > 1 && b[b.len() - 1] == '.' { b.len() - 1 } else { b.len() }
@@ -234,10 +233,8 @@ priv fn is_hostname_bytes(b: [u8]) -> bool {
         let start = i
         let digits = true
         while i < end && b[i] != '.' {
-            let c = b[i]
-            let is_digit = c >= '0' && c <= '9'
-            if !is_digit { digits = false }
-            if !(is_digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') { return false }
+            if !is_host_char(b[i]) { return false }
+            digits = digits && b[i] >= '0' && b[i] <= '9'
             i += 1
         }
         let len = i - start

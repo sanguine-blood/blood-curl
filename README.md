@@ -97,7 +97,7 @@ If an HTTP/2 connection breaks during a batch, each request that is sent again o
 
 A server or proxy that keeps libcurl busy with what is no part of an answer is cut off. Until then the rest of its batch waits, whatever the limits on time say. That is over within a few tenths of a second on Linux and takes up to 2 seconds on macOS. With libcurl 8.1 to 8.6, such as the 8.5 in Ubuntu 24.04, it can take 20 seconds. Several such connections add up.
 
-A server that sends such things in small portions, or with pieces of an answer in between, is not cut off. It can slow its batch down until its own request ends. That can be up to 10 seconds after its limit on macOS, and up to 40 with libcurl 8.1 to 8.6. So set limits, and keep requests to servers that you do not trust out of the batches of others. In gVisor, which does not count the bytes of a connection, only floods of TLS messages are cut off.
+A server that sends such things in small portions, or mixes enough of an answer in between, is not cut off. It can slow its batch down until its own request ends. That can be up to 10 seconds after its limit on macOS, and up to 40 with libcurl 8.1 to 8.6. So set limits, and keep requests to servers that you do not trust out of the batches of others. In gVisor, which does not count the bytes of a connection, only floods of TLS messages are cut off.
 
 An `https` answer that says nowhere how long it is has to end with TLS's own goodbye. Without that the call fails with `RequestError.BodyRead`, because somebody on the way may have cut the answer short.
 
