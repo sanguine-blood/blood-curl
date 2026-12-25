@@ -82,7 +82,7 @@ priv fn store_add(store: std.sync.Mutex<Store>, move x: Exchange) -> http.BodyHa
 /// Whether `(slot, gen)` names a response that is still open.
 priv fn store_holds(s: Store, slot: u32, gen: u32) -> bool {
     let i = slot.to_u64()
-    i < s.slots.len() && s.slots[i].gen == gen
+    i < s.slots.len() && s.slots[i].gen == gen && !(s.slots[i].state is .Free)
 }
 
 priv fn stale_handle() -> http.ClientError { http.invalid_body_handle_error(.Get, "", "body handle is invalid or already closed") }
@@ -125,8 +125,8 @@ priv fn store_read(store: std.sync.Mutex<Store>, handle: http.BodyHandle, max: u
             chunk
         }
         .Err(f) => {
-            // Cancelling a call undoes nothing, and there is no wait left that it could end.
-            let stays = f is .Request { kind: .Cancelled } && flight_over(x.flight)
+            // Cancelling a call undoes nothing once the whole body has been read, and there is no wait left that it could end.
+            let stays = f is .Request { kind: .Cancelled } && flight_over(x.flight) && (x.flight.bodyless || transfer_look(x.flight.transfer).waiting == 0)
             let error = failure_error(move f, x.flight.method, x.flight.url, x.flight.status)
             if stays {
                 store_put(store, slot, .Open { exchange: move x })

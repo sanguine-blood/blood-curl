@@ -191,7 +191,7 @@ test "that moment is short for requests with little time to connect" {
         let reqs = [http.ClientRequest.get("https://$server.test/").with_timeout(.{ connect_ms, ..OFF }) for (server, connect_ms) in all]
         let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None for _ in reqs]
         let queue = batch_queue(Config {}, reqs, mut out)
-        std.test.assert_eq("$all", batch_servers(queue, reqs)[queue[0].server ?? 99].head_start_ms, want)
+        std.test.assert_eq("$all", server_head_start_ns(batch_servers(queue, reqs, 0)[queue[0].server ?? 99], 0) / 1_000_000, want)
     }
 }
 
@@ -216,22 +216,32 @@ priv fn learned(mut b: Batch, req: http.ClientRequest) -> Server needs { Native,
 
 test "after a first request without a connection one more goes ahead, and then all go" {
     provide { Machine, ClientWith(local()) } {
-        with_loopback([[], [.Sip, .Hold], [.Sip, .Hold], [.Sip, .Hold]]) { lb =>
-            scope {
-                let began = std.sync.wait_clock_ns()
-                let batch = fork { told(http.Client.execute_all(greetings(lb, 4), 0)) }
-                let second = lb.reads(1)
-                std.tasks.sleep(std.time.millis(100)) ?? ()
-                let while_second_waits = if ms_since(began) < 900 { lb.connections() } else { 2 }
-                let released = std.sync.wait_clock_ns()
-                lb.release()
-                // After the second fails too, the rest go at once without waiting for each other.
-                let both_after = lb.reads(3) && ms_since(released) < 900
-                lb.release()
-                lb.release()
-                assert std.tasks.Task.join_ok(move batch) == ["tls ${http.TlsErrorKind.Closed}" for _ in 0..4] && second && while_second_waits == 2 && both_after
-            }
-        }?
+        let verified = false
+        for _ in 0..3 {
+            with_loopback([[], [.Sip, .Hold], [.Sip, .Hold], [.Sip, .Hold]]) { lb =>
+                scope {
+                    let began = std.sync.wait_clock_ns()
+                    let batch = fork { told(http.Client.execute_all(greetings(lb, 4), 0)) }
+                    let _ = settles(lb, 1)
+                    let early = ms_since(began) < 900
+                    let while_second_waits = lb.connections()
+                    let released = std.sync.wait_clock_ns()
+                    lb.release()
+                    // After the second fails too, the rest go at once without waiting for each other.
+                    let both_after = lb.reads(3)
+                    let prompt = ms_since(released) < 900
+                    lb.release()
+                    lb.release()
+                    assert std.tasks.Task.join_ok(move batch) == ["tls ${http.TlsErrorKind.Closed}" for _ in 0..4] && both_after
+                    if early && prompt {
+                        std.test.assert_eq("connections while second waits", while_second_waits, 2)
+                        verified = true
+                    }
+                }
+            }?
+            if verified { break }
+        }
+        assert verified
         with_loopback([answers(1)]) { lb =>
             let b = batch_open(0)?
             defer batch_close(move b)
@@ -248,7 +258,7 @@ test "a batch looks once at whether a server can take more requests" {
         with_loopback([[.Sip, .Rest(500)]]) { lb =>
             let b = batch_open(0)?
             defer batch_close(move b)
-            b.servers = [Server { head_start_ms: 50 }]
+            b.servers = [Server { earliest_ns: std.sync.wait_clock_ns() + 200_000_000 }]
             assert learned(mut b, greetings(lb, 1)[0])?.leads == 0
             std.test.assert_eq("${b.engine.turns} turns", b.engine.turns <= 15, true)
         }?

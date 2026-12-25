@@ -39,11 +39,13 @@ priv const MISLEADING: [(u32, u32); 18] = [
 ]
 
 /// `text` as an error can repeat it, when a server may have had a say in it. It is cut to a sensible length and has nothing [[MISLEADING]].
-priv fn outside(text: str) -> str {
+priv fn outside(text: view str) -> str {
     let cut = text.floor_char_boundary(OUTSIDE_MAX)
     // Never grows, since it can hold a proxy's password until [[failure_of]] has looked at it.
     let out = std.text.with_capacity(cut + 4)
-    for c in text[0..cut].chars() {
+    let prefix = text[0..cut]
+    defer std.text.zeroize(mut prefix)
+    for c in prefix.chars() {
         if !MISLEADING[0..18].any({ r => c >= r.0 && c <= r.1 }) { out.push_char(c) }
     }
     if cut < text.len() { out.push(" ...") }

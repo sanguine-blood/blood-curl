@@ -41,6 +41,9 @@ test "a handle is good for one close and never reaches the slot's next response"
             let req = http.ClientRequest.get(lb.url("/"))
             let (_, _, first) = http.OpenedResponse.into_parts(client_open(store, local(), req)?)
             store_drop(store, move first)?
+            // A handle matching a free slot's next generation must not free it again.
+            std.test.assert_eq("free slot close", complaint(try store_drop(store, copy(store, 0, 2))), STALE)
+            assert store.with { mut s => s.free.len() } == 1
             let (_, _, second) = http.OpenedResponse.into_parts(client_open(store, local(), req)?)
             defer store_drop(store, move second) ?? ()
 

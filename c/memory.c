@@ -13,13 +13,18 @@
 /* Called through a volatile pointer, memset cannot be optimised away before a free. */
 static void *(*const volatile fill)(void *, int, size_t) = memset;
 
+void bc_wipe(void *p, size_t n) {
+    if (p && n > 0) fill(p, 0, n);
+}
+
 void bc_wipe_free(void *p, size_t n) {
     if (!p) return;
-    fill(p, 0, n);
+    bc_wipe(p, n);
     free(p);
 }
 
 CURLcode bc_text_copy(const uint8_t *text, size_t n, char **out) {
+    if (n == SIZE_MAX) return CURLE_OUT_OF_MEMORY;
     if (n > 0 && memchr(text, 0, n)) return CURLE_BAD_FUNCTION_ARGUMENT;
     char *copy = malloc(n + 1);
     if (!copy) return CURLE_OUT_OF_MEMORY;

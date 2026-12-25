@@ -1,0 +1,82 @@
+/// Head-start limits and stale-connection retries in a batch.
+namespace curl
+
+test "a batch head start respects total_ms when connect_ms is off" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Sip, .Hold], []]) { lb =>
+            scope {
+                let url = "https://127.0.0.1:${lb.port}/"
+                let reqs = [
+                    http.ClientRequest.get(url).with_timeout(.{ total_ms: 2000, ..OFF }),
+                    http.ClientRequest.get(url).with_timeout(.{ total_ms: 400, ..OFF }),
+                ]
+                let batch = fork { told(http.Client.execute_all(reqs, 0)) }
+                let second_tried = lb.closes(1)
+                lb.release()
+                let got = std.tasks.Task.join_ok(move batch)
+                assert second_tried && got == ["tls ${http.TlsErrorKind.Closed}", "tls ${http.TlsErrorKind.Closed}"]
+            }
+        }?
+    }
+}
+
+test "a delayed batch lead caps its head start by the remaining connect time" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, .Rest(700), .Echo, .Drain]]) { slow1 =>
+            with_loopback([[.Take, .Rest(700), .Echo, .Drain]]) { slow2 =>
+                with_loopback([[.Sip, .Hold], []]) { lb =>
+                    scope {
+                        let url = "https://127.0.0.1:${lb.port}/"
+                        let reqs = [
+                            http.ClientRequest.get(slow1.url("/0")).with_timeout(OFF),
+                            http.ClientRequest.get(slow2.url("/1")).with_timeout(OFF),
+                            http.ClientRequest.get(url).with_timeout(.{ connect_ms: 1000, ..OFF }),
+                            http.ClientRequest.get(url).with_timeout(.{ connect_ms: 1000, ..OFF }),
+                        ]
+                        let batch = fork { told(http.Client.execute_all(reqs, 2)) }
+                        let second_tried = lb.closes(1)
+                        lb.release()
+                        let got = std.tasks.Task.join_ok(move batch)
+                        assert second_tried && got[0] == "/0" && got[1] == "/1" && got[3] == "tls ${http.TlsErrorKind.Closed}"
+                    }
+                }?
+            }?
+        }?
+    }
+}
+
+test "a stale retry in a batch gets a fresh connect limit while keeping the batch total" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, .Echo, .Take, .Rest(250)], [.Take, .Echo, .Drain]]) { lb =>
+            let reqs = [
+                http.ClientRequest.get(lb.url("/0")).with_timeout(.{ connect_ms: 150, headers_ms: 5000, total_ms: 5000, ..OFF }),
+                http.ClientRequest.get(lb.url("/1")).with_timeout(.{ connect_ms: 150, headers_ms: 5000, total_ms: 5000, ..OFF }),
+            ]
+            assert told(http.Client.execute_all(reqs, 1)) == ["/0", "/1"]
+        }?
+    }
+}
+
+test "a stale retry updates whether its server shares connections" {
+    provide { Machine } {
+        with_loopback([[.Take, .Echo, .Take], [.Take, .Echo, .Drain]]) { lb =>
+            let b = batch_open(1)?
+            defer batch_close(move b)
+            b.servers = [Server { leads: 0, shares: true }]
+            let reqs = [http.ClientRequest.get(lb.url("/0")), http.ClientRequest.get(lb.url("/1"))]
+            let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None, .None]
+            batch_start(mut b, 0, reqs[0], request_check(reqs[0], local())?, local(), false, .None)?
+            let _ = only_answer(mut b, reqs[0])?
+            batch_start(mut b, 1, reqs[1], request_check(reqs[1], local())?, local(), false, .Some(0))?
+            // As if the reused connection had spoken HTTP/2, and the replacement speaks HTTP/1.1.
+            b.live[0].flight.connecting = false
+            loop {
+                let changed = batch_collect(mut b, local(), reqs, mut out)
+                if out[1] is .Some(_) { break }
+                if !changed { engine_sleep(mut b.engine, batch_limit(b))? }
+                engine_turn(mut b.engine)?
+            }
+            assert out[1] is .Some(.Ok(r)) && r.body == b"/1" && !b.servers[0].shares
+        }?
+    }
+}

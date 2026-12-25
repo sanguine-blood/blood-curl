@@ -16,7 +16,7 @@
 #define TURN_NS INT64_C(100000000)
 
 int64_t bc_clock_ns(clockid_t id) {
-    struct timespec t;
+    struct timespec t = {0};
     clock_gettime(id, &t);
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
@@ -269,9 +269,10 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
         from = to;
     }
     /* libcurl 8.18 has OpenSSL read ahead. A request that is sent back can leave the answer to another inside, and no socket would tell of that. */
-    for (size_t i = e->refused ? e->socket_count : 0; rc == CURLM_OK && i-- > 0;)
-        if (i < e->socket_count && e->sockets[i].fd >= 0) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
+    bool refused = e->refused;
     e->refused = false;
+    for (size_t i = refused ? e->socket_count : 0; rc == CURLM_OK && i-- > 0;)
+        if (i < e->socket_count && e->sockets[i].fd >= 0) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
     collect_finished(e);
     bc_call_leave(&c);
     if (rc) e->broken = true;

@@ -37,7 +37,7 @@ static size_t on_head(char *line, size_t size, size_t count, void *user) {
         t->fault = BC_FAULT_CODING;
         return 0;
     }
-    if (!bc_buffer_add(&t->head, line, n)) {
+    if (!t->head_done && !bc_buffer_add(&t->head, line, n)) {
         t->fault = BC_FAULT_MEMORY;
         return 0;
     }
@@ -90,6 +90,7 @@ static int on_connected(void *user, char *remote_ip, char *local_ip, int remote_
     t->sent = true;
     /* It can be there from another address of the server. */
     t->fault = BC_FAULT_NONE;
+    t->refused[0] = '\0';
     snprintf(t->ends, sizeof t->ends, "%s %d %s %d", local_ip, local_port, remote_ip, remote_port);
     bc_socket_up(t->home, t, local_port);
     bc_tls_meet(t);
@@ -194,10 +195,9 @@ void bc_transfer_end(bc_transfer *t) {
     if (e) curl_multi_remove_handle(e->multi, t->easy);
     curl_easy_cleanup(t->easy);
     bc_call_leave(&c);
-    for (size_t i = 0; e && i < e->socket_count; i++)
-        if (e->sockets[i].opener == t) e->sockets[i].opener = NULL;
+    if (e) bc_socket_forget(e, t);
     /* By hand, for the case that curl does not use our allocator. */
-    for (struct curl_slist *h = t->headers; h; h = h->next) memset(h->data, 0, strlen(h->data));
+    for (struct curl_slist *h = t->headers; h; h = h->next) bc_wipe(h->data, strlen(h->data));
     curl_slist_free_all(t->headers);
     bc_wipe_free(t->upload, t->upload_len);
     bc_buffer_free(&t->head);
