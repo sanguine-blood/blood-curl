@@ -73,6 +73,10 @@ priv struct Route {
     login: view str
     /// The host, and the port if there is one.
     address: view str
+    /// The unbracketed host to dial.
+    host: view str
+    /// The port to dial.
+    port: u16
 }
 
 priv const SCHEMES: [str; 7] = ["http", "https", "socks", "socks4", "socks4a", "socks5", "socks5h"]
@@ -104,7 +108,7 @@ priv fn match_scheme(text: view str, end: u64) -> Option<str> {
     .None
 }
 
-/// Reads a proxy setting. The failure does not quote it, because it can hold a password in a place where nobody would look for one.
+/// Reads a proxy setting without copying the host, login, or scheme to the heap, so a misplaced password cannot leak into freed memory.
 priv fn route_parse(text: view str) -> Route from { text } fails { Failure } {
     let scheme_end = text.find("://") ?? 0
     let scheme_opt: Option<str> = if scheme_end == 0 { .Some("http") } else { match_scheme(text, scheme_end) }
@@ -115,43 +119,137 @@ priv fn route_parse(text: view str) -> Route from { text } fails { Failure } {
     let address: view str = if at == authority.len() { authority } else { authority[at + 1..authority.len()] }
     let .Some(scheme) = scheme_opt else { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
     if authority.contains("/") || has_control(login) { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
-    let addr_copy: Vec<u8> = Vec.with_capacity(address.len() + 2)
-    defer std.crypto.Wipe.wipe_in_place(mut addr_copy)
-    addr_copy.push_bytes(address)
-    let ok = host_port_bytes(addr_copy)
-    if !ok {
-        addr_copy.push_bytes(":1")
-        if !host_port_bytes(addr_copy) { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
-    }
-    Route { scheme, login, address }
+    let usual: u16 = if scheme == "https" { 443 } else { 1080 }
+    let .Some((host, port)) = split_proxy_address(address, usual) else { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
+    Route { scheme, login, address, host, port }
 }
 
-/// Whether `bytes` is a valid `host:port`, wiping the temporary string and any quoted copy in `FetchError` afterwards.
-priv fn host_port_bytes(bytes: [u8]) -> bool {
-    let s = std.text.from_utf8_lossy(bytes)
-    defer std.text.zeroize(mut s)
-    match try http.parse_upstream_target(s) {
-        .Ok(.Tcp { host, .. }) => {
-            let host = move host
-            std.text.zeroize(mut host)
-            true
+/// Splits `address` into `(unbracketed host, port)` purely on bytes with no heap allocation.
+priv fn split_proxy_address(address: view str, default_port: u16) -> Option<(view str, u16)> from { address } {
+    let b: [u8] = address
+    if b.is_empty() { return .None }
+    if b[0] == '[' {
+        let close = std.bytes.find_byte(b, 1, b.len(), ']')
+        if close >= b.len() || close == 1 || !is_ipv6_bytes(b[1..close]) { return .None }
+        let rest = close + 1
+        let port = if rest == b.len() {
+            default_port
+        } else if b[rest] == ':' {
+            parse_port_bytes(b[rest + 1..b.len()]) ?? return .None
+        } else {
+            return .None
         }
-        .Err(.BadAddress { addr } | .UnsupportedAddress { addr }) => {
-            let addr = move addr
-            std.text.zeroize(mut addr)
-            false
-        }
-        .Err(.BadUrl { url }) => {
-            let url = move url
-            std.text.zeroize(mut url)
-            false
-        }
-        _ => false
+        let host: view str = address[1..close]
+        return .Some((host, port))
     }
+    if b.len() >= 5 && b[0..5] == b"unix:" { return .None }
+    let colon = std.bytes.find_byte(b, 0, b.len(), ':')
+    let port = if colon == b.len() {
+        default_port
+    } else {
+        if std.bytes.find_byte(b, colon + 1, b.len(), ':') < b.len() { return .None }
+        parse_port_bytes(b[colon + 1..b.len()]) ?? return .None
+    }
+    let host_bytes = b[0..colon]
+    if !is_ipv4_bytes(host_bytes) && !is_hostname_bytes(host_bytes) { return .None }
+    let host: view str = address[0..colon]
+    .Some((host, port))
 }
 
-/// The host and port that `s` consists of.
-priv fn host_port(s: str) -> Option<(str, u16)> { if (try http.parse_upstream_target(s)) is .Ok(.Tcp { host, port }) { .Some((host.clone(), port)) } else { .None } }
+priv fn parse_port_bytes(b: [u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 5 || b[0] == '0' { return .None }
+    let v: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v == 0 || v > 65535 { .None } else { .Some(v.to_u16()) }
+}
+
+priv fn is_ipv4_bytes(b: [u8]) -> bool {
+    let parts: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        let val: u64 = 0
+        while i < b.len() && b[i] != '.' {
+            if b[i] < '0' || b[i] > '9' { return false }
+            val = val * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        let len = i - start
+        if len == 0 || len > 3 || (len > 1 && b[start] == '0') || val > 255 { return false }
+        parts += 1
+        if i == b.len() { break }
+        if i + 1 == b.len() { return false }
+        i += 1
+    }
+    parts == 4
+}
+
+priv fn is_ipv6_bytes(b: [u8]) -> bool {
+    if b.len() < 2 || b.len() > 45 { return false }
+    let groups: u64 = 0
+    let compressed = false
+    let i: u64 = 0
+    if b[0] == ':' {
+        if b[1] != ':' { return false }
+        compressed = true
+        i = 2
+        if i == b.len() { return true }
+    }
+    while i < b.len() {
+        let start = i
+        while i < b.len() && b[i] != ':' { i += 1 }
+        let part = b[start..i]
+        if i == b.len() && std.bytes.find_byte(part, 0, part.len(), '.') < part.len() {
+            if !is_ipv4_bytes(part) { return false }
+            groups += 2
+            break
+        }
+        if part.is_empty() || part.len() > 4 { return false }
+        for c in part {
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+        }
+        groups += 1
+        if i == b.len() { break }
+        i += 1
+        if i == b.len() { return false }
+        if b[i] == ':' {
+            if compressed { return false }
+            compressed = true
+            i += 1
+            if i == b.len() { break }
+        }
+    }
+    if compressed { groups < 8 } else { groups == 8 }
+}
+
+priv fn is_hostname_bytes(b: [u8]) -> bool {
+    let end = if b.len() > 1 && b[b.len() - 1] == '.' { b.len() - 1 } else { b.len() }
+    if end == 0 || end > 253 { return false }
+    let i: u64 = 0
+    let last_all_digits = false
+    while i < end {
+        let start = i
+        let digits = true
+        while i < end && b[i] != '.' {
+            let c = b[i]
+            let is_digit = c >= '0' && c <= '9'
+            if !is_digit { digits = false }
+            if !(is_digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') { return false }
+            i += 1
+        }
+        let len = i - start
+        if len == 0 || len > 63 || b[start] == '-' || b[i - 1] == '-' { return false }
+        last_all_digits = digits
+        if i < end {
+            if i + 1 == end { return false }
+            i += 1
+        }
+    }
+    !last_all_digits
+}
 
 /// Whether `login` has a control character, written out or percent-encoded. Releases of libcurl such as 8.7.1 go to the server without the proxy then, and say nothing.
 priv fn has_control(login: [u8]) -> bool {
@@ -167,10 +265,7 @@ priv fn has_control(login: [u8]) -> bool {
 }
 
 /// The host and port that libcurl dials for the proxy.
-priv fn route_own(r: Route) -> (str, u16) {
-    let usual = if r.scheme == "https" { "443" } else { "1080" }
-    host_port(r.address) ?? host_port("${r.address}:$usual") ?? ("", 0)
-}
+priv fn route_own(r: Route) -> (view str, u16) from { r } { (r.host, r.port) }
 
 /// Whether the proxy is given a plain `http` request to pass on, with the whole URL for a target. The others only pass bytes through.
 priv fn route_takes_requests(r: Route) -> bool { r.scheme.starts_with("http") }

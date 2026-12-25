@@ -392,3 +392,18 @@ test "wiping a proxy setting leaves nothing of it" {
     proxy_wipe(mut p)
     assert p.http == .Some("") && p.https == .Some("")
 }
+
+test "only an https proxy marks a plain http route as veiled" {
+    provide { Machine } {
+        let u = http.parse_url("http://server.test/")?
+        for (scheme, want) in [("http", false), ("socks5", false), ("https", true)] {
+            let t = transfer_open()?
+            defer transfer_close(move t)
+            let cfg = Config { allow_http: true, proxy: Proxy.url("$scheme://127.0.0.1:8080") }
+            std.test.assert_eq(scheme, request_route(mut t, u, cfg)?, want)
+        }
+        let t = transfer_open()?
+        defer transfer_close(move t)
+        assert !request_route(mut t, u, Config { allow_http: true })?
+    }
+}

@@ -37,9 +37,9 @@ priv fn request_transfer(req: http.ClientRequest, u: http.Url, config: Config, c
     // CURLPROTO_HTTP | CURLPROTO_HTTPS
     transfer_number(mut t, c"PROTOCOLS", 3)?
     transfer_number(mut t, c"FOLLOWLOCATION", 0)?
-    request_route(mut t, u, config)?
+    let proxy_tls = request_route(mut t, u, config)?
     transfer_number(mut t, c"CONNECTTIMEOUT_MS", connect_ms(connect, std.sync.wait_clock_ns()))?
-    request_repeats(mut t, req.method, u.scheme is .Https || proxy_for(config.proxy, u) is .Some(_))
+    request_repeats(mut t, req.method, u.scheme is .Https || proxy_tls)
     let alone = request_closes(req)
     if alone {
         transfer_number(mut t, c"FRESH_CONNECT", 1)?
@@ -66,18 +66,18 @@ priv fn request_repeats(mut t: Transfer, method: http.Method, tls: bool) needs {
     if !method.is_idempotent() { Native.transfer_send_once(t.raw, tls) }
 }
 
-/// Sets whom to connect to, and what to call the target there.
-priv fn request_route(mut t: Transfer, u: http.Url, config: Config) needs { Native } fails { Failure } {
+/// Sets whom to connect to, and what to call the target there. Returns whether the connection to the proxy uses TLS.
+priv fn request_route(mut t: Transfer, u: http.Url, config: Config) -> bool needs { Native } fails { Failure } {
     let proxy: Vec<u8> = []
     defer std.crypto.Wipe.wipe_in_place(mut proxy)
     // Newer releases of libcurl drop a `?` with nothing behind it from the URL.
     let target = u.target.clone()
-    // The proxy's host and port. Port 0 is nobody's.
-    let own = ("", 0u16)
+    let proxy_tls = false
     if proxy_for(config.proxy, u) is .Some(text) {
         let route = route_parse(text)?
         proxy = route_url(route, u.host)
-        own = route_own(route)
+        let (own_host, own_port) = route_own(route)
+        proxy_tls = route.scheme == "https"
         if u.scheme is .Http && route_takes_requests(route) { target = http.url_text(u) }
         request_tls(mut t, PROXY_TLS, config, false)?
         // CURLHEADER_SEPARATE: the request's headers are not for the proxy to see.
@@ -85,12 +85,15 @@ priv fn request_route(mut t: Transfer, u: http.Url, config: Config) needs { Nati
         transfer_number(mut t, c"SUPPRESS_CONNECT_HEADERS", 1)?
         // CURLAUTH_BASIC. libcurl would offer the user's Kerberos ticket as well.
         transfer_number(mut t, c"SOCKS5_AUTH", 1)?
+        if !config.allow_private_ips { Native.transfer_public_only(t.raw, own_host, own_port) }
+    } else if !config.allow_private_ips {
+        Native.transfer_public_only(t.raw, "", 0)
     }
-    if !config.allow_private_ips { Native.transfer_public_only(t.raw, own.0, own.1) }
     // Unless these two are set, curl looks for a proxy in the environment.
     transfer_text(mut t, c"PROXY", proxy)?
     transfer_text(mut t, c"NOPROXY", "")?
     transfer_text(mut t, c"REQUEST_TARGET", target)?
+    proxy_tls
 }
 
 /// The limit that curl is told. It divides the time between a name's addresses, so without one a dead first address would keep it from trying the second. Ours comes a second earlier, so that it is ours that ends the request.

@@ -17,6 +17,7 @@ priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
     let at = std.bytes.find_byte(raw, 0, raw.len(), '\n') + 1
     let status = head_status(raw[0..at - 1]) ?? fail .Malformed { detail: "the response has no valid status line" }
     let name = ""
+    let ended = false
     // Never grows, so that no part of a value is left behind in freed memory.
     let value: Vec<u8> = Vec.with_capacity(raw.len())
     defer std.crypto.Wipe.wipe_in_place(mut value)
@@ -37,7 +38,10 @@ priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
             continue
         }
         if !name.is_empty() { head_add(mut headers, name, value)? }
-        if last { break }
+        if last {
+            ended = end < raw.len()
+            break
+        }
         let colon = std.bytes.find_byte(line, 0, line.len(), ':')
         if colon == line.len() || folded || garbled { fail .Malformed { detail: "a response header line has no name or no colon" } }
         name = std.text.from_utf8_lossy(line[0..colon])
@@ -45,6 +49,7 @@ priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
         value.clear()
         value.push_bytes(trim_ows(line[colon + 1..line.len()]))
     }
+    if !ended { fail .Malformed { detail: "the response head is incomplete" } }
     let framing = head_framing(if raw[0..8] == b"HTTP/1.0" { "HTTP/1.0" } else { "HTTP/1.1" }, status, headers, method)?
     Head { status, headers, bodyless: framing is .Empty, open_ended: framing is .UntilClose }
 }

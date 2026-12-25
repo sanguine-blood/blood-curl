@@ -9,6 +9,8 @@ priv linear struct Batch {
     most: u64
     /// Body bytes that count against the batch's ceiling, those of incomplete answers included.
     held: u64
+    /// First index in `live` that has not yet had a turn.
+    fresh_from: u64
     started_ns: u64
     /// What is known of each server that can take several requests on one connection, by [[Queued]]'s `server`.
     servers: Vec<Server>
@@ -71,7 +73,7 @@ priv fn batch_open(max_in_flight: u64) -> Batch needs { Native, std.sys.Poll } f
     let engine = engine_open()?
     errdefer engine_close(move engine)
     engine_host_limit(mut engine, http.CLIENT_DEFAULT_BATCH_CONNS_PER_HOST)?
-    Batch { engine, live: Vec.new_linear(), most, held: 0, started_ns, servers: [] }
+    Batch { engine, live: Vec.new_linear(), most, held: 0, fresh_from: 0, started_ns, servers: [] }
 }
 
 priv fn batch_close(move b: Batch) needs { Native, std.sys.Poll } {
@@ -101,7 +103,6 @@ priv fn batch_drive(mut b: Batch, config: Config, reqs: [http.ClientRequest], mu
     b.servers = batch_servers(queue, reqs, b.started_ns)
     let next: u64 = 0
     loop {
-        let fresh_from = b.live.len()
         for i in next..queue.len() {
             if b.live.len() >= b.most { break }
             if queue[i].started || queue[i].server is .Some(s) && b.servers[s].until_ns != 0 { continue }
@@ -110,9 +111,10 @@ priv fn batch_drive(mut b: Batch, config: Config, reqs: [http.ClientRequest], mu
             if (try batch_start(mut b, q.at, reqs[q.at], q.target, config, false, q.server)) is .Err(f) { out[q.at] = failed(reqs[q.at], move f) }
         }
         while next < queue.len() && queue[next].started { next += 1 }
-        if batch_expire_fresh(mut b, fresh_from, reqs, mut out) && next < queue.len() { continue }
+        if batch_expire_fresh(mut b, reqs, mut out) && next < queue.len() { continue }
         if b.live.len() == 0 { break }
         engine_turn(mut b.engine)?
+        b.fresh_from = b.live.len()
         if !batch_collect(mut b, config, reqs, mut out) { engine_sleep(mut b.engine, batch_limit(b))? }
     }
 }
@@ -173,11 +175,11 @@ priv fn batch_start(mut b: Batch, at: u64, req: http.ClientRequest, target: http
     }
 }
 
-/// Removes requests added since `from` whose deadline or scope ran out before their first turn, so they are never sent.
-priv fn batch_expire_fresh(mut b: Batch, from: u64, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) -> bool needs { Native } {
+/// Removes requests added since the last turn whose deadline or scope ran out before their first turn, so they are never sent.
+priv fn batch_expire_fresh(mut b: Batch, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) -> bool needs { Native } {
     let dropped = false
     let now = std.sync.wait_clock_ns()
-    let i = from
+    let i = b.fresh_from
     while i < b.live.len() {
         if (try limit_check(b.live[i].flight.limit, now)) is .Err(f) {
             if b.live[i].server is .Some(s) { let _ = server_learns(mut b.servers[s], b.live[i].flight, false) }
@@ -207,6 +209,7 @@ priv fn batch_collect(mut b: Batch, config: Config, reqs: [http.ClientRequest], 
         }
         changed = true
         let .Some(m) = b.live.try_remove(i) else { break }
+        if i < b.fresh_from { b.fresh_from -= 1 }
         let at = m.at
         match move step {
             .Ok(_) => out[at] = .Some(.Ok(member_answer(move m, req)))

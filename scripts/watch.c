@@ -8,25 +8,17 @@ static pthread_mutex_t cond_track_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t *live_conds[64];
 static size_t live_cond_count;
 static atomic_bool double_cond_init;
-
 static int checked_cond_init(pthread_cond_t *c, const pthread_condattr_t *attr) {
     pthread_mutex_lock(&cond_track_lock);
-    for (size_t i = 0; i < live_cond_count; i++)
-        if (live_conds[i] == c) double_cond_init = true;
+    for (size_t i = 0; i < live_cond_count; i++) if (live_conds[i] == c) double_cond_init = true;
     int rc = pthread_cond_init(c, attr);
     if (rc == 0 && live_cond_count < 64) live_conds[live_cond_count++] = c;
     pthread_mutex_unlock(&cond_track_lock);
     return rc;
 }
-
 static int checked_cond_destroy(pthread_cond_t *c) {
     pthread_mutex_lock(&cond_track_lock);
-    for (size_t i = 0; i < live_cond_count; i++) {
-        if (live_conds[i] == c) {
-            live_conds[i] = live_conds[--live_cond_count];
-            break;
-        }
-    }
+    for (size_t i = 0; i < live_cond_count; i++) if (live_conds[i] == c) { live_conds[i] = live_conds[--live_cond_count]; break; }
     int rc = pthread_cond_destroy(c);
     pthread_mutex_unlock(&cond_track_lock);
     return rc;
@@ -98,43 +90,34 @@ static bc_transfer *started(bc_engine *e) {
 
 /* As when curl reports that `t` can send its request on `fd`. */
 static void connected(bc_transfer *t, int fd) {
-    struct sockaddr_in here = {0}, there = {0};
-    socklen_t hl = sizeof here, tl = sizeof there;
+    struct sockaddr_in h = {0}, p = {0};
+    socklen_t hl = sizeof h, pl = sizeof p;
     char lip[INET_ADDRSTRLEN] = "127.0.0.1", rip[INET_ADDRSTRLEN] = "127.0.0.1";
-    getsockname(fd, (struct sockaddr *)&here, &hl);
-    getpeername(fd, (struct sockaddr *)&there, &tl);
-    inet_ntop(AF_INET, &here.sin_addr, lip, sizeof lip);
-    inet_ntop(AF_INET, &there.sin_addr, rip, sizeof rip);
-    on_connected(t, rip, lip, ntohs(there.sin_port), ntohs(here.sin_port));
+    getsockname(fd, (struct sockaddr *)&h, &hl);
+    getpeername(fd, (struct sockaddr *)&p, &pl);
+    inet_ntop(AF_INET, &h.sin_addr, lip, sizeof lip);
+    inet_ntop(AF_INET, &p.sin_addr, rip, sizeof rip);
+    on_connected(t, rip, lip, ntohs(p.sin_port), ntohs(h.sin_port));
 }
 
-/* Two connections that share the same local port on 127.0.0.1 to two different peers. */
 static void flooded_pair(int out[2]) {
-    int l[2], c[2];
-    struct sockaddr_in srv[2];
-    for (int i = 0; i < 2; i++) {
-        srv[i] = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-        socklen_t sz = sizeof srv[i];
-        l[i] = socket(AF_INET, SOCK_STREAM, 0);
-        if (l[i] < 0 || bind(l[i], (struct sockaddr *)&srv[i], sz) || listen(l[i], 1) || getsockname(l[i], (struct sockaddr *)&srv[i], &sz)) exit(2);
-    }
-    struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    socklen_t lsz = sizeof local;
+    struct sockaddr_in loc = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t lsz = sizeof loc;
     int one = 1;
     for (int i = 0; i < 2; i++) {
-        c[i] = socket(AF_INET, SOCK_STREAM, 0);
-        if (c[i] < 0) exit(2);
-        setsockopt(c[i], SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in srv = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t sz = sizeof srv;
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        if (l < 0 || bind(l, (struct sockaddr *)&srv, sz) || listen(l, 1) || getsockname(l, (struct sockaddr *)&srv, &sz)) exit(2);
+        out[i] = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(out[i], SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 #ifdef SO_REUSEPORT
-        setsockopt(c[i], SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        setsockopt(out[i], SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
 #endif
-        if (bind(c[i], (struct sockaddr *)&local, lsz)) exit(2);
-        if (i == 0 && getsockname(c[0], (struct sockaddr *)&local, &lsz)) exit(2);
-        if (connect(c[i], (struct sockaddr *)&srv[i], sizeof srv[i])) exit(2);
+        if (out[i] < 0 || bind(out[i], (struct sockaddr *)&loc, lsz) || (i == 0 && getsockname(out[0], (struct sockaddr *)&loc, &lsz)) || connect(out[i], (struct sockaddr *)&srv, sz)) exit(2);
         pthread_t server;
-        if (!bc_thread_start(&server, flood, (void *)(intptr_t)accept(l[i], NULL, NULL))) exit(2);
-        close(l[i]);
-        out[i] = c[i];
+        if (!bc_thread_start(&server, flood, (void *)(intptr_t)accept(l, NULL, NULL))) exit(2);
+        close(l);
     }
 }
 
@@ -164,6 +147,7 @@ typedef struct {
     double seconds;
     size_t piece;       /* what it reads every hundredth of a second */
     size_t word;        /* what it hands on each time */
+    bool headers;       /* hand `word` on as headers instead of body */
     bool waits;         /* `seconds` are spent without a processor */
     bool ends;          /* and another begins, each second */
     bool lasted, other_lasted;
@@ -187,7 +171,16 @@ static void *busy_call(void *of) {
         n = recv(fd, bytes, s->piece, MSG_WAITALL);
         /* More than nothing, and less than the first. */
         if (i < 20) recv(other, bytes, s->piece, MSG_WAITALL);
-        if (s->word) on_body(bytes, 1, s->word, t);
+        if (s->word && s->headers) {
+            char hdr[512];
+            size_t hlen = s->word < sizeof hdr ? s->word : sizeof hdr - 1;
+            memset(hdr, 'a', hlen);
+            memcpy(hdr, "X-H: ", 5);
+            memcpy(hdr + hlen - 2, "\r\n", 2);
+            t->head_left = MB;
+            t->head.len = 0;
+            on_head(hdr, 1, hlen, t);
+        } else if (s->word) on_body(bytes, 1, s->word, t);
         if (s->ends && i % 100 == 99) bc_watch_enter(e);
         if (s->waits) usleep(10000);
         else while (busy_ns() < from + (i + 1) * 10 * MS) {}
@@ -232,6 +225,7 @@ static bc_engine *turning; /* the engine whose turn it is */
 static uint64_t last_call;
 static bool own_calls = true; /* whether each socket has been served in a call of its own */
 static bc_engine *leaves; /* the engine that stops watching the first of these sockets as soon as that is served */
+static bc_transfer *refuse_again;
 static int timeout_calls;
 static CURLMcode serve(CURLM *multi, curl_socket_t fd, int events, int *running) {
     (void)multi;
@@ -240,6 +234,12 @@ static CURLMcode serve(CURLM *multi, curl_socket_t fd, int events, int *running)
     if (fd == CURL_SOCKET_TIMEOUT) timeout_calls++;
     for (size_t i = 0; i < sizeof served / sizeof *served; i++)
         if (served[i].fd == fd) served[i].times++;
+    if (refuse_again && fd == served[0].fd) {
+        static char refused[] = "REFUSED_STREAM, retrying a fresh connect\n";
+        bc_transfer *rt = refuse_again;
+        refuse_again = NULL;
+        on_log(rt->easy, CURLINFO_TEXT, refused, sizeof refused - 1, rt);
+    }
     if (turning) {
         own_calls = own_calls && turning->calls % 2 == 1 && turning->calls != last_call;
         last_call = turning->calls;
@@ -298,6 +298,8 @@ static void check_turns(void) {
     on_timer(NULL, 0, e);
     blood_curl_engine_turn(e);
     expect("a turn serves curl's timer when due", timeout_calls == 1 && blood_curl_engine_due(e) == UINT64_MAX);
+    on_timer(NULL, LONG_MAX, e);
+    expect("a huge timer does not overflow", e->due_ns == INT64_MAX && blood_curl_engine_due(e) > 0 && blood_curl_engine_due(e) < UINT64_MAX);
     blood_curl_engine_free(e);
 
     e = blood_curl_engine_new();
@@ -322,8 +324,13 @@ static void check_refusal(void) {
     for (int i = 0; i < 2; i++) served[i].times = 0;
     timeout_calls = 0;
     on_log(t->easy, CURLINFO_TEXT, refused, sizeof refused - 1, t);
-    for (int i = 0; i < 2; i++) blood_curl_engine_turn(e);
-    expect("once after a request was sent back, every connection gets a look", served[0].times == 1 && served[1].times == 1 && timeout_calls == 0);
+    expect("a pending refusal wakes immediately", blood_curl_engine_due(e) == 0);
+    refuse_again = t;
+    blood_curl_engine_turn(e);
+    expect("a second refusal during a sweep gets another look", served[0].times == 2 && served[1].times == 2 && timeout_calls == 0);
+    for (int i = 0; i < 2; i++) served[i].times = 0;
+    blood_curl_engine_turn(e);
+    expect("once after a request was sent back, every connection gets a look", served[0].times == 0 && served[1].times == 0);
     for (int i = 0; i < 2; i++) bc_socket_close(e, served[i].fd);
     blood_curl_transfer_free(t);
     blood_curl_engine_free(e);
@@ -391,19 +398,16 @@ static void check_setup(void) {
     expect("what a proxy or a certificate needs is let through", lasts(e, fd, 300 * KB));
     expect("but not more, in however many calls", !lasts(e, fd, 300 * KB));
     bc_socket_close(e, fd);
-
     /* The same number, for a connection that is not the engine's. */
     int again = flooded();
     expect("a socket that has been closed is left alone", again == fd && lasts(e, again, MB));
     close(again);
-
     fd = flooded();
     bc_socket_opened(e, fd, t);
     connected(t, fd);
     bc_transfer_finish(t, CURLE_RECV_ERROR);
     expect("a transfer that has found another address does not hear of it", t->fault == BC_FAULT_NONE);
     bc_socket_close(e, fd);
-
     fd = flooded();
     bc_socket_opened(e, fd, t);
     lasts(e, fd, MB);
@@ -416,7 +420,6 @@ static void check_setup(void) {
     connected(t, fd);
     expect("a connection makes up for one that there was no memory for", t->fault == BC_FAULT_NONE && !t->refused[0]);
     bc_socket_close(e, fd);
-
     /* A setup-phase flood leaves no dead entry behind once its transfer is gone. */
     bc_transfer *doomed = started(e);
     fd = flooded();
@@ -425,7 +428,6 @@ static void check_setup(void) {
     bc_socket_close(e, fd);
     blood_curl_transfer_free(doomed);
     expect("a cut setup connection is forgotten with its transfer", e->socket_count == 0);
-
     /* The transfer goes while its connection is being made, which others may wait for. */
     bc_transfer *guest = started(e);
     fd = flooded();
@@ -440,8 +442,6 @@ static void check_setup(void) {
     connected(t, fd);
     expect("a connection outlives the transfer that opened it", lasts(e, fd, MB));
     bc_socket_close(e, fd);
-
-    /* Two orphaned connections sharing one local port to different peers are distinguished by all four endpoints. */
     int pair[2];
     flooded_pair(pair);
     bc_transfer *g1 = started(e), *g2 = started(e);
@@ -458,6 +458,18 @@ static void check_setup(void) {
     expect("an adopted orphan matches both local and remote endpoints", !first_up && second_up);
     bc_socket_close(e, pair[0]);
     bc_socket_close(e, pair[1]);
+    blood_curl_transfer_public_only(t, NULL, 0, 0);
+    struct curl_sockaddr sa = {.family = AF_INET, .socktype = SOCK_STREAM, .addrlen = sizeof(struct sockaddr_in)};
+    struct sockaddr_in *in = (struct sockaddr_in *)&sa.addr;
+    in->sin_family = AF_INET;
+    in->sin_port = htons(80);
+    inet_pton(AF_INET, "127.0.0.1", &in->sin_addr);
+    curl_socket_t bad_fd = bc_dial(t, CURLSOCKTYPE_IPCXN, &sa);
+    t->fault = BC_FAULT_MEMORY;
+    inet_pton(AF_INET, "93.184.216.34", &in->sin_addr);
+    curl_socket_t pub_fd = bc_dial(t, CURLSOCKTYPE_IPCXN, &sa);
+    expect("dialling a public address clears a prior refusal and fault", bad_fd == CURL_SOCKET_BAD && pub_fd != CURL_SOCKET_BAD && !t->refused[0] && t->fault == BC_FAULT_NONE);
+    if (pub_fd != CURL_SOCKET_BAD) bc_socket_close(e, pub_fd);
     blood_curl_transfer_free(t);
     blood_curl_engine_free(e);
 }
@@ -465,21 +477,17 @@ static void check_setup(void) {
 static void check_silence(void) {
     uint32_t real_version = version_number;
     spell now[] = {
-        {.seconds = 3, .piece = 64 * KB},
-        {.seconds = 3, .piece = 16 * KB, .word = 500},
-        {.seconds = 3, .piece = KB},
-        {.seconds = 3, .piece = 64 * KB, .waits = true},
-        {.seconds = 3, .piece = 64 * KB, .word = 100},
-        {.seconds = 3, .piece = 64 * KB, .ends = true},
-        {.seconds = 3, .piece = 16 * KB, .word = 57},
+        {.seconds = 3, .piece = 64 * KB}, {.seconds = 3, .piece = 16 * KB, .word = 500}, {.seconds = 3, .piece = KB}, {.seconds = 3, .piece = 64 * KB, .waits = true},
+        {.seconds = 3, .piece = 64 * KB, .word = 100}, {.seconds = 3, .piece = 64 * KB, .ends = true}, {.seconds = 3, .piece = 16 * KB, .word = 57}, {.seconds = 3, .piece = 16 * KB, .word = 500, .headers = true},
     };
     version_number = 0x081200;
-    busy_calls(now, 7);
+    busy_calls(now, 8);
     expect("a connection that keeps us busy for nothing is cut off", !now[0].lasted && now[0].used > 1.9 && now[0].used < 2.5);
     expect("some bytes of an answer now and then do not help it", !now[4].lasted);
     expect("the others in the same call are not", now[0].other_lasted);
     expect("neither is one whose answer has far more around it", now[1].lasted);
     expect("or that pads each small HTTP/2 frame to the limit", now[6].lasted);
+    expect("or that sends only headers", now[7].lasted);
     expect("or that sends little", now[2].lasted);
     expect("or that only takes long", now[3].lasted);
     expect("or that takes long in many calls", now[5].lasted);

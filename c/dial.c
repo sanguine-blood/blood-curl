@@ -73,6 +73,8 @@ curl_socket_t bc_dial(void *user, curlsocktype purpose, struct curl_sockaddr *to
     bc_transfer *t = user;
     t->looking_up = false;
     if (refuses(t, &to->addr) || !bc_transfer_may_go_out(t)) return CURL_SOCKET_BAD;
+    t->fault = BC_FAULT_NONE;
+    t->refused[0] = '\0';
     t->dialled = true;
     t->sent = false;
     /* A child process that inherited the socket would keep the connection open. */
