@@ -28,9 +28,9 @@ pub layer ClientWith(move config: Config): http.Client needs { Native, std.sys.P
 }
 
 /// Overwrites the one secret that a configuration can hold.
-priv fn config_close(move c: Config) { proxy_wipe(mut c.proxy) }
+priv fn config_close(move c: Config) { Config.wipe(mut c) }
 
-/// What a client needs in a `main`: `provide { curl.System, curl.ClientWith(config) }`.
+/// What a client needs in a `main`: `provide { curl.System, curl.ClientWith(config) }`. Programs that already provide `std.sys.Host` and `std.tasks.PoolTasks` can provide `curl.Native` directly alongside `curl.Client` or `curl.ClientWith(config)`.
 pub bundle System = { std.sys.Host, std.tasks.PoolTasks, Native }
 
 /// Everything a `main` needs to make requests with [[Client]].

@@ -216,3 +216,18 @@ test "a user agent cannot smuggle in a header" {
         assert refusal(http.ClientRequest.get("http://127.0.0.1:9/")) is .Some(.InvalidHeader { .. })
     }
 }
+
+test "request_closes recognizes close tokens without matching substrings" {
+    for (val, want) in [
+        ("close", true),
+        ("CLOSE", true),
+        ("keep-alive, \tClose\t", true),
+        (",close,", true),
+        ("close-ish", false),
+        ("keep-alive", false),
+        ("", false),
+    ] {
+        let req = http.ClientRequest.get("http://127.0.0.1:9/").with_header("Connection", val)?
+        std.test.assert_eq(val, request_closes(req), want)
+    }
+}

@@ -15,20 +15,20 @@ priv fn check_lookup(s: Setup) -> u64 needs { curl.Native, std.sys.Env, std.sys.
         let before = descriptors()
         failures += verdict("a request that is cancelled does not wait for a name lookup$old", given_up(patient, false, 100, 100), "in time: RequestError.Cancelled")
         failures += verdict("a batch that is cancelled does not wait for a name lookup$old", given_up(patient, true, 100, 100), "in time: RequestError.Cancelled")
-        failures += verdict("a request that runs out of time does not wait for a name lookup$old", given_up(hasty, false, 50, 1000), "in time: RequestError.Timeout")
+        failures += verdict("a request that runs out of time does not wait for a name lookup$old", given_up(hasty, false, 50, 1000), "in time: RequestError.Timeout { phase: TimeoutPhase.Connect }")
         // By then libcurl's own limit for connecting has passed as well.
         failures += verdict("a batch does not wait for the lookup of a request that ran out of time$old", given_up(others, true, 1300, 1300), "in time: RequestError.Cancelled")
         // This one lasts longer than the lookup.
         let got = [answer(a) for a in http.Client.execute_all(others, 1)]
-        failures += verdict("a batch goes on after a request that ran out of time during a name lookup$old", if got[1..22].all({ a => a == "200 later" }) { got[0].clone() } else { "$got" }, "Timeout")
+        failures += verdict("a batch goes on after a request that ran out of time during a name lookup$old", if got[1..22].all({ a => a == "200 later" }) { got[0].clone() } else { "$got" }, "TimeoutPhase.Connect")
         let left = descriptors()
         for _ in 0..50 {
             if left == before { break }
             std.tasks.sleep(std.time.millis(100)) ?? ()
             left = descriptors()
         }
-        failures += verdict("nothing is left of them when the lookups are over$old", "$left descriptors", "$before descriptors")
-        failures += verdict("none of them went out after all$old", ask(order(s.at("any"), "count given up")), "200 0")
+        failures += verdict_eq("nothing is left of them when the lookups are over$old", if before == std.u64.MAX || left == std.u64.MAX { "unreadable /dev/fd" } else { "$left descriptors" }, "$before descriptors")
+        failures += verdict_eq("none of them went out after all$old", ask(order(s.at("any"), "count given up")), "200 0")
     }
     failures
 }
@@ -63,5 +63,10 @@ priv fn cancel_after(tok: std.tasks.CancelToken, ms: u64) needs { std.tasks.Task
     tok.cancel()
 }
 
-/// How many descriptors this process has open.
-priv fn descriptors() -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("/dev/fd") ?? []).len() }
+/// How many descriptors this process has open, or `u64.MAX` if `/dev/fd` could not be listed.
+priv fn descriptors() -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.list("/dev/fd") {
+        .Ok(list) => list.len()
+        .Err(_) => std.u64.MAX
+    }
+}

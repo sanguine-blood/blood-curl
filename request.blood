@@ -7,15 +7,28 @@ priv fn request_check(req: http.ClientRequest, config: Config) -> http.Url fails
     // curl reads `127.1` and `0x7f000001` as addresses. This refuses every spelling that is neither a name nor a canonical address.
     if (try http.parse_upstream_target("${u.host}:${u.port}")) is .Err { fail bad_url(http.url_text(u)) }
     // Which headers a request may carry depends on their names and on what `Connection` says, so no other value is copied.
-    let lines = ""
+    // Pre-size `lines` (3x for worst-case UTF-8 replacement expansion) so growth never abandons a `Connection` value in freed memory.
+    let cap: u64 = 0
+    for h in req.headers.entries() {
+        cap += h.name.len() + 4
+        if h.name.eq_ignore_ascii_case("Connection") { cap += h.value.view_of().len() * 3 }
+    }
+    let lines = std.text.with_capacity(cap)
+    defer std.text.zeroize(mut lines)
     for h in req.headers.entries() {
         lines.push(h.name)
         lines.push(": ")
-        if h.name.eq_ignore_ascii_case("Connection") { lines.push(std.text.from_utf8_lossy(h.value.view_of())) }
+        if h.name.eq_ignore_ascii_case("Connection") {
+            // Copy directly into pre-sized `lines` so no intermediate conversion buffer can grow and leave a value behind.
+            for b in h.value.view_of() {
+                if b < 0x80 { lines.push_char(std.text.Char(b.to_u32())) } else { lines.push("\u{fffd}") }
+            }
+        }
         lines.push("\r\n")
     }
     try {
-        let _ = http.format_request_head(req.method, u, "*/*", lines, req.body.len(), true)?
+        let formatted = http.format_request_head(req.method, u, "*/*", lines, req.body.len(), true)?
+        std.text.zeroize(mut formatted)
     } catch {
         http.BadUrl { url } => fail bad_url(url)
     }
@@ -37,10 +50,10 @@ priv fn request_transfer(req: http.ClientRequest, u: http.Url, config: Config, c
     // CURLPROTO_HTTP | CURLPROTO_HTTPS
     transfer_number(mut t, c"PROTOCOLS", 3)?
     transfer_number(mut t, c"FOLLOWLOCATION", 0)?
-    let proxy_tls = request_route(mut t, u, config)?
+    let alone = request_closes(req)
+    let proxy_tls = request_route(mut t, u, config, alone)?
     transfer_number(mut t, c"CONNECTTIMEOUT_MS", connect_ms(connect, std.sync.wait_clock_ns()))?
     request_repeats(mut t, req.method, u.scheme is .Https || proxy_tls)
-    let alone = request_closes(req)
     if alone {
         transfer_number(mut t, c"FRESH_CONNECT", 1)?
         transfer_number(mut t, c"FORBID_REUSE", 1)?
@@ -55,7 +68,28 @@ priv fn request_transfer(req: http.ClientRequest, u: http.Url, config: Config, c
 
 /// Whether `req` asks for a connection of its own, with `Connection: close`.
 priv fn request_closes(req: http.ClientRequest) -> bool {
-    req.headers.entries().any { h => h.name.eq_ignore_ascii_case("Connection") && std.text.from_utf8_lossy(h.value.view_of()).split(",").any({ word => word.trim().eq_ignore_ascii_case("close") }) }
+    req.headers.entries().any { h => h.name.eq_ignore_ascii_case("Connection") && has_connection_token(h.value.view_of(), b"close") }
+}
+
+/// Whether the comma-separated header value `bytes` contains `token` (ASCII case-insensitive), without allocating.
+priv fn has_connection_token(bytes: [u8], token: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let comma = std.bytes.find_byte(bytes, i, bytes.len(), ',')
+        if ascii_eq_ignore_case(trim_ows(bytes[i..comma]), token) { return true }
+        i = comma + 1
+    }
+    false
+}
+
+priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let y = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if x != y { return false }
+    }
+    true
 }
 
 /// Leaves it to [[flight_failure]] whether the request is sent again when an old connection fails it. `tls` is whether there can be TLS on the way, to the server or to a proxy.
@@ -67,7 +101,7 @@ priv fn request_repeats(mut t: Transfer, method: http.Method, tls: bool) needs {
 }
 
 /// Sets whom to connect to, and what to call the target there. Returns whether the connection to the proxy uses TLS.
-priv fn request_route(mut t: Transfer, u: http.Url, config: Config) -> bool needs { Native } fails { Failure } {
+priv fn request_route(mut t: Transfer, u: http.Url, config: Config, alone: bool = false) -> bool needs { Native } fails { Failure } {
     let proxy: Vec<u8> = []
     defer std.crypto.Wipe.wipe_in_place(mut proxy)
     // Newer releases of libcurl drop a `?` with nothing behind it from the URL.
@@ -79,7 +113,7 @@ priv fn request_route(mut t: Transfer, u: http.Url, config: Config) -> bool need
         let (own_host, own_port) = route_own(route)
         proxy_tls = route.scheme == "https"
         if u.scheme is .Http && route_takes_requests(route) { target = http.url_text(u) }
-        request_tls(mut t, PROXY_TLS, config, false)?
+        request_tls(mut t, PROXY_TLS, config, alone)?
         // CURLHEADER_SEPARATE: the request's headers are not for the proxy to see.
         transfer_number(mut t, c"HEADEROPT", 1)?
         transfer_number(mut t, c"SUPPRESS_CONNECT_HEADERS", 1)?
@@ -133,8 +167,7 @@ priv fn request_headers(mut t: Transfer, req: http.ClientRequest, user_agent: st
     for h in req.headers.entries() { request_header(mut t, h.name, h.value)? }
     if !req.headers.contains("User-Agent") && !user_agent.is_empty() {
         // The caller's headers were checked when they were made. This one was not.
-        let own = http.ClientHeaders.new()
-        try { own.set("User-Agent", user_agent)? } catch { err => fail .Request(.InvalidHeader { err }) }
+        try { http.validate_header_value("User-Agent", std.bytes.of_str(user_agent))? } catch { err => fail .Request(.InvalidHeader { err }) }
         request_header(mut t, "User-Agent", std.bytes.of_str(user_agent))?
     }
     if !req.headers.contains("Content-Type") {

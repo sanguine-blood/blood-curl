@@ -54,10 +54,11 @@ priv fn store_engine(store: std.sync.Mutex<Store>, origin: str) -> Engine needs 
     }
 }
 
-/// Ends an exchange and keeps its engine for later, if the connection allows it.
+/// Ends an exchange and keeps its engine for later, if the connection and pool settings allow it.
 priv fn store_finish(store: std.sync.Mutex<Store>, move x: Exchange) needs { Native, std.sys.Poll } {
     let origin = http.origin(x.flight.target)
-    let .Some(engine) = exchange_finish(move x) else { return }
+    let keep = store.with { mut s => s.pool.max > 0 }
+    let .Some(engine) = exchange_finish(move x, keep) else { return }
     let expired = Vec.new_linear<Idle>()
     store.with { mut s => pool_put(mut s.pool, move engine, origin, Native.uptime_ns(), mut expired) }
     expired.drain_with { move i => idle_close(move i) }
@@ -71,6 +72,7 @@ priv fn store_add(store: std.sync.Mutex<Store>, move x: Exchange) -> http.BodyHa
             let old = std.mem.replace(mut s.slots[slot].state, .Open { exchange: move x })
             (http.BodyHandle.mint(s.mint, at, s.slots[slot].gen), move old)
         } else {
+            assert s.slots.len() < std.u32.MAX.to_u64()
             s.slots.push_linear(Slot { gen: 1, state: .Open { exchange: move x } })
             (http.BodyHandle.mint(s.mint, (s.slots.len() - 1).to_u32(), 1), SlotState.Free)
         }
@@ -79,10 +81,10 @@ priv fn store_add(store: std.sync.Mutex<Store>, move x: Exchange) -> http.BodyHa
     handle
 }
 
-/// Whether `(slot, gen)` names a response that is still open.
+/// Whether `(slot, gen)` names a response that is still open or failed (neither free nor currently checked out).
 priv fn store_holds(s: Store, slot: u32, gen: u32) -> bool {
     let i = slot.to_u64()
-    i < s.slots.len() && s.slots[i].gen == gen && !(s.slots[i].state is .Free)
+    i < s.slots.len() && s.slots[i].gen == gen && s.slots[i].state is .Open { .. } | .Failed { .. }
 }
 
 priv fn stale_handle() -> http.ClientError { http.invalid_body_handle_error(.Get, "", "body handle is invalid or already closed") }

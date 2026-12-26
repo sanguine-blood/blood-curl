@@ -70,7 +70,7 @@ struct bc_engine {
     int64_t due_ns; /* when curl wants its timeout call, on CLOCK_MONOTONIC; negative for never */
     bc_transfer *left; /* freed by the caller, but not yet by curl, which would have waited for a name lookup */
     bool broken; /* a turn has failed, or a socket could not be watched */
-    bool refused; /* a server has sent a request back since the last turn */
+    bool refused; /* a server has sent a request back and open connections still need another look */
     atomic_uint_least64_t heard; /* bytes of answers (headers and bodies) that curl has handed on */
     /* The rest is under the lock in watch.c. Only the thread that uses the engine changes the list. */
     bc_socket *sockets;
@@ -95,6 +95,8 @@ typedef struct {
 void bc_call_enter(bc_call *c, bc_engine *e);
 void bc_call_leave(bc_call *c);
 
+/* Ensures libcurl is initialized with our wiping allocator and SSL backend before any handle is created. */
+bool bc_start_curl(void);
 int64_t bc_clock_ns(clockid_t id);
 
 const char *blood_curl_version(void);
@@ -109,7 +111,7 @@ void blood_curl_engine_free(bc_engine *e);
 CURLMcode blood_curl_engine_host_limit(bc_engine *e, uint32_t n);
 /* The descriptor that is readable when a socket needs the engine's attention. It belongs to the engine. */
 int blood_curl_engine_queue(const bc_engine *e);
-/* Does the work that can be done without waiting, or some of it if there is much. The descriptor is readable then. After a failure, all that is left to do is to free the transfers and the engine. */
+/* Does the work that can be done without waiting, or some of it if there is much. The descriptor is readable, or blood_curl_engine_due returns 0, then. After a failure, all that is left to do is to free the transfers and the engine. */
 CURLMcode blood_curl_engine_turn(bc_engine *e);
 /* Whether another transfer can use it. */
 bool blood_curl_engine_sound(const bc_engine *e);
@@ -125,6 +127,9 @@ bool bc_engine_hung_up(const bc_engine *e, const bc_ends ends);
 bool bc_thread_start(pthread_t *out, void *(*run)(void *), void *user);
 /* Starts the thread that ends floods, if it is not there. It stays, and sleeps while nobody is in a call. */
 bool bc_watch_start(void);
+/* Serializes non-atomic FD_CLOEXEC socket creation against concurrent fork() via the atfork mutex. Known limitation on macOS: posix_spawn() without POSIX_SPAWN_CLOEXEC_DEFAULT does not run pthread_atfork handlers and is not covered by this lock. */
+void bc_fork_lock(void);
+void bc_fork_unlock(void);
 /* The engines that there are. */
 void bc_watch_add(bc_engine *e);
 void bc_watch_remove(bc_engine *e);
@@ -141,6 +146,8 @@ void bc_socket_forget(bc_engine *e, const bc_transfer *t);
 int bc_socket_close(void *user, curl_socket_t fd);
 /* Cuts off the connection that `t` is on, or is making. */
 void bc_socket_cut(bc_engine *e, const bc_transfer *t);
+/* Shuts down a live connection that `t` is on without marking it as a flood, so curl will not reuse it. */
+void bc_socket_drop(bc_engine *e, const bc_transfer *t);
 /* Whether that has been done to it. */
 bool bc_socket_was_cut(bc_engine *e, const bc_transfer *t);
 
@@ -176,6 +183,7 @@ struct bc_transfer {
     bool dialled; /* curl opened a connection for it */
     bool sent;
     bool written;
+    bool answered;
     bool head_done;
     bool paused;
     bool closing; /* freed as far as the caller is concerned: it must not go out, and the rest of the body is thrown away */
@@ -183,7 +191,14 @@ struct bc_transfer {
     bool kept;
     bool reused;
     bool shares;
+    bool alpn_known;
     bool torn;
+    bool has_header;
+    bool last_framing;
+    bool cl_nonzero;
+    bool suspect_head;
+    uint8_t cl_count;
+    uint8_t te_count;
     uint64_t told_in; /* the last call into curl in which a message of TLS came for it */
     uint32_t messages; /* and how many did */
     bc_ends ends;
@@ -195,7 +210,7 @@ struct bc_transfer {
 typedef struct {
     uint64_t waiting;  /* body bytes ready to be read */
     uint64_t peak;     /* the most that ever waited */
-    uint64_t head_len; /* size of the final head */
+    uint64_t head_len; /* bytes buffered for the current head; size of the final head once `head` is set, until taken */
     int64_t verify;    /* CURLINFO_SSL_VERIFYRESULT, or its counterpart for the proxy if that is where it went wrong */
     CURLcode code;     /* the outcome */
     uint8_t sent; /* connected, and past the point where the request goes out */
@@ -207,7 +222,12 @@ typedef struct {
     uint8_t written; /* something of the request may have reached the server. With TLS it takes blood_curl_transfer_send_once to know. */
     uint8_t shares; /* others can use the connection at the same time */
     uint8_t torn; /* The other side of TLS had not said that it ends when curl was about to close the connection. curl can call that a success. */
+    uint8_t answered; /* at least one byte of a response head arrived, interim heads included */
 } bc_progress;
+
+_Static_assert(sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(long) == 8, "blood-curl FFI assumes 64-bit LP64");
+_Static_assert(sizeof(CURLcode) == 4 && sizeof(CURLMcode) == 4, "blood-curl FFI assumes 32-bit curl error enums");
+_Static_assert(sizeof(bc_progress) == 48 && offsetof(bc_progress, code) == 32 && offsetof(bc_progress, answered) == 45, "bc_progress must match Progress in native.blood");
 
 /* `high_water`: unread body bytes at which the socket is left alone until the reader catches up. `head_max`: the most bytes of header lines to accept in a response, interim heads and trailers included. */
 bc_transfer *blood_curl_transfer_new(size_t high_water, size_t head_max);
@@ -225,6 +245,8 @@ CURLcode blood_curl_transfer_set_upload(bc_transfer *t, const uint8_t *bytes, si
 /* Keeps curl from sending the request a second time by itself if the server may have received something of the first. The transfer then ends as if the server had closed the connection without an answer. `tls`: there can be TLS on the way, to the server or to a proxy. */
 void blood_curl_transfer_send_once(bc_transfer *t, bool tls);
 CURLMcode blood_curl_transfer_start(bc_transfer *t, bc_engine *e);
+/* Shuts down a non-multiplexed live connection after a malformed response so curl cannot reuse it in a batch. */
+void blood_curl_transfer_poison(bc_transfer *t);
 void blood_curl_transfer_look(const bc_transfer *t, bc_progress *out);
 size_t blood_curl_transfer_take_head(bc_transfer *t, uint8_t *out, size_t cap);
 size_t blood_curl_transfer_read(bc_transfer *t, uint8_t *out, size_t cap);

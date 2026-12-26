@@ -26,8 +26,12 @@ priv fn exchange_close(move x: Exchange) needs { Native, std.sys.Poll } {
     engine_close(move engine)
 }
 
-/// Ends the exchange but keeps its engine, if the connection can carry another request.
-priv fn exchange_finish(move x: Exchange) -> Option<Engine> needs { Native, std.sys.Poll } {
+/// Ends the exchange and keeps its engine if `keep` is true and the connection can carry another request.
+priv fn exchange_finish(move x: Exchange, keep: bool = true) -> Option<Engine> needs { Native, std.sys.Poll } {
+    if !keep {
+        exchange_close(move x)
+        return .None
+    }
     // The end of a body can arrive after its last byte, which is where many callers stop reading.
     if transfer_look(x.flight.transfer).done == 0 { engine_turn(mut x.engine) ?? () }
     let p = transfer_look(x.flight.transfer)

@@ -57,7 +57,14 @@ priv fn flight_head(mut f: Flight, config: Config) -> Option<Head> needs { Nativ
     if p.head != 0 {
         let raw = transfer_head(mut f.transfer, p.head_len)
         defer std.crypto.Wipe.wipe_in_place(mut raw)
-        let head = head_parse(raw, f.method)?
+        let head = match try head_parse(raw, f.method, p.shares != 0) {
+            .Ok(head) => move head
+            .Err(err) => {
+                // Prevent a cached HTTP/1.1 keep-alive connection with ambiguous framing from being reused in a batch.
+                transfer_poison(mut f.transfer)
+                fail err
+            }
+        }
         f.status = head.status
         f.bodyless = head.bodyless
         f.open_ended = head.open_ended
@@ -116,7 +123,9 @@ priv fn flight_body(mut f: Flight, max: u64) -> Option<http.ClientBodyChunk> nee
         flight_excuse(f, p)?
         let message = transfer_message(f.transfer)
         defer std.text.zeroize(mut message)
-        fail failure_of(p, message, f.target)
+        let err = failure_of(p, message, f.target)
+        if err is .Malformed { .. } { transfer_poison(mut f.transfer) }
+        fail err
     }
     if max == 0 { .Some(http.ClientBodyChunk { data: [], done: false }) } else { .None }
 }

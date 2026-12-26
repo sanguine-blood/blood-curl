@@ -32,6 +32,9 @@ pub struct Config {
 /// The strict defaults.
 pub fn Config.default() -> Config { Config {} }
 
+/// Overwrites any secrets stored in `c` (such as proxy credentials). [[ClientWith]] calls this automatically when its scope ends; call it yourself if `c` is cloned or discarded early.
+pub fn Config.wipe(mut c: Config) { Proxy.wipe(mut c.proxy) }
+
 /// A client certificate and its private key, as paths of PEM files.
 @derive(std.Eq, std.Show)
 pub struct Identity {

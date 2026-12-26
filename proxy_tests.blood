@@ -29,7 +29,7 @@ test "an https request asks its proxy for a tunnel and keeps its own headers out
         with_loopback([[.Take, send(established), .Notice]]) { lb =>
             provide { ClientWith(through(lb, "http", "alice:hunter2@")) } {
                 let req = http.ClientRequest.get("https://server.test/secret").with_header("Authorization", "Bearer token")?.with_header("X-Mine", "1")?
-                // The server begins to talk TLS to a proxy that hangs up on it.
+                // The client begins to talk TLS to a proxy that hangs up on it.
                 std.test.assert_eq("end", refusal_kind(req), "tls ${http.TlsErrorKind.Closed}")
             }
             let got = lb.requests()[0].clone()
@@ -243,6 +243,8 @@ test "a bypass list has names with everything below them, addresses, blocks and 
         ("a.test", "a.test.example", false),
         (".a.test", "a.test", true),
         ("*.a.test", "b.a.test", true),
+        ("*a.test", "a.test", false),
+        ("a.test*", "a.test", false),
         ("A.Test.", "b.a.test", true),
         ("a.test", "a.test.", true),
         ("x, a.test ,y", "a.test", true),
@@ -322,12 +324,16 @@ test "a proxy URL needs a scheme that libcurl knows and an address, and nothing 
         ("http://a%20b:%c3%a9%2@proxy.test", "http", "a%20b:%c3%a9%2", "proxy.test"),
         ("999999999999999999999999.example:8080", "http", "", "999999999999999999999999.example:8080"),
         ("http://proxy.test:08080", "http", "", "proxy.test:08080"),
+        ("http://unix:3128", "http", "", "unix:3128"),
+        ("http://[::]:8080", "http", "", "[::]:8080"),
+        ("http://[1::]:8080", "http", "", "[1::]:8080"),
+        ("http://[::ffff:127.0.0.1]:8080", "http", "", "[::ffff:127.0.0.1]:8080"),
     ]
     for (text, scheme, login, address) in good {
         let r = route_parse(text)?
         std.test.assert_eq(text, "${r.scheme} ${r.login} ${r.address}", "$scheme $login $address")
     }
-    for bad in ["", "http://", "://a", "ftp://proxy.test", "http://proxy.test:0", "http://proxy.test:00000", "http://proxy.test:", "http://proxy.test:99999", "http://a b", "http://proxy.test/path", "http://proxy.test?", "http://proxy.test#", "http://alice:12/3@proxy.test", "http://127.1:80", "http://0x7f000001:80", "http://127.0.0.0x1:80", "http://0x7f.0x1:80", "http://0x:80", "http://0x7f000001.:80", "unix:3128", "unix:/x", "http://::1", "999999999999999999999999.1.1.1:8080", "http://[::ffff:999999999999999999999999.1.1.1]:8080"] {
+    for bad in ["", "http://", "://a", "ftp://proxy.test", "http://proxy.test:0", "http://proxy.test:00000", "http://proxy.test:", "http://proxy.test:99999", "http://a b", "http://proxy.test/path", "http://proxy.test?", "http://proxy.test#", "http://alice:12/3@proxy.test", "http://127.1:80", "http://0x7f000001:80", "http://127.0.0.0x1:80", "http://0x7f.0x1:80", "http://0x:80", "http://0x7f000001.:80", "http://0177.0.0.1:80", "http://2130706433:80", "unix:3128", "UNIX:3128", "unix:/x", "http://::1", "http://[1::2::3]:80", "http://[fe80::1%en0]:80", "http://[::1]x", "http://[]", "http://[::1", "999999999999999999999999.1.1.1:8080", "http://[::ffff:999999999999999999999999.1.1.1]:8080"] {
         std.test.assert_eq(bad, (try route_parse(bad)) is .Err, true)
     }
 }
@@ -391,8 +397,23 @@ test "a proxy's user and password stay out of every error" {
 
 test "wiping a proxy setting leaves nothing of it" {
     let p = Proxy.url("http://alice:hunter2@a-proxy-with-a-long-name.test:3128")
-    proxy_wipe(mut p)
-    assert p.http == .Some("") && p.https == .Some("")
+    Proxy.wipe(mut p)
+    assert p.http is .None && p.https is .None && std.text.show(p) == "Proxy.none"
+    let c = Config { proxy: Proxy.none().with_http("http://u:pw@a.test:80").with_https("https://u:pw@b.test:443") }
+    assert c.proxy.http == .Some("http://u:pw@a.test:80") && c.proxy.https == .Some("https://u:pw@b.test:443")
+    Config.wipe(mut c)
+    assert c.proxy.http is .None && c.proxy.https is .None
+}
+
+test "an IPv6 literal proxy works with allow_private_ips false" {
+    provide { Machine } {
+        if !has_ipv6() { return }
+        with_loopback([answers(1)], std.sys.SocketAddr.localhost_v6(0)) { lb =>
+            provide { ClientWith(Config { allow_http: true, proxy: Proxy.none().with_http("http://[::1]:${lb.port}") }) } {
+                assert http.Client.get("http://server.test/")?.body == b"hi"
+            }
+        }?
+    }
 }
 
 test "only an https proxy marks a plain http route as veiled" {

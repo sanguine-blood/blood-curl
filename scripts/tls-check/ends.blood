@@ -1,21 +1,22 @@
 /// Connections that end before their time.
 namespace tls_check
 
-/// An answer without a length goes on until its connection ends, which anybody on the way can bring about. Only what TLS itself says is the word of the server.
-priv fn check_ends(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+/// An answer without a length goes on until its connection ends, which anybody on the way can bring about. Only what TLS itself says is the word of the server. `torn` is whether the TLS library relies on `bc_tls_part` (`RECEIVED_SHUTDOWN`) rather than OpenSSL 3's native unexpected-EOF error.
+priv fn check_ends(s: Setup, torn: bool) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
     let failures: u64 = 0
+    let cut_want = if torn { "without a word from the other side of TLS" } else { "BodyRead" }
     provide { curl.ClientWith(s.config()) } {
         for server in ["raw-1.2", "raw-1.3"] {
-            // The second one is not true.
-            for line in ["HTTP/1.1 200 OK", "HTTP/2 200"] {
-                let whole = order(s.at(server), "$line\r\n\r\nsaid politely")
-                let half = order(s.at(server), "$line\r\n\r\nthe first ha")
-                let got = [answer(a) for a in http.Client.execute_all([whole.clone(), half.clone()], 0)]
-                for (where, whole, half) in [("", ask(whole), ask(half)), (", in a batch", got[0].clone(), got[1].clone())] {
-                    failures += verdict("an answer that goes on until the server says goodbye, '$line', $server$where", whole, "200 said politely")
-                    failures += verdict("an answer that someone cut short, '$line', $server$where", half, "BodyRead")
-                }
+            let whole = order(s.at(server), "HTTP/1.1 200 OK\r\n\r\nsaid politely")
+            let half = order(s.at(server), "HTTP/1.1 200 OK\r\n\r\nthe first ha")
+            let got = [answer(a) for a in http.Client.execute_all([whole.clone(), half.clone()], 0)]
+            for (where, whole, half) in [("", ask(whole), ask(half)), (", in a batch", got[0].clone(), got[1].clone())] {
+                failures += verdict_eq("an answer that goes on until the server says goodbye, $server$where", whole, "200 said politely")
+                failures += verdict("an answer that someone cut short, $server$where", half, cut_want)
             }
+            // An HTTP/1.1 server pretending to be HTTP/2 is refused outright as malformed.
+            let spoof = order(s.at(server), "HTTP/2 200\r\n\r\nsaid politely")
+            failures += verdict("a spoofed HTTP/2 status line over HTTP/1.1, $server", ask(spoof), "Malformed")
         }
     }
     failures
@@ -65,7 +66,7 @@ priv fn check_late(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.S
                 let _ = ask(order(url, "first"))
                 answer(try http.Client.execute(hasty))
             }
-            failures += verdict("no second try after the limit on the total${if batch { ", in a batch" } else { "" }}", "$got, seen ${ask(order(url, "count $body"))}", "TimeoutPhase.Total }, seen 200 1")
+            failures += verdict_eq("no second try after the limit on the total${if batch { ", in a batch" } else { "" }}", "$got, seen ${ask(order(url, "count $body"))}", "RequestError.Timeout { phase: TimeoutPhase.Total }, seen 200 1")
         }
     }
     failures

@@ -33,15 +33,41 @@ pub fn Proxy.from_env() -> Proxy needs { std.sys.Env } {
     }
 }
 
+/// Routes `http://` requests through the proxy at `url`, replacing any previous `http` proxy.
+pub fn Proxy.with_http(move p: Proxy, url: str) -> Proxy {
+    text_wipe(std.mem.replace(mut p.http, .Some(url.clone())))
+    move p
+}
+
+/// Routes `https://` requests through the proxy at `url`, replacing any previous `https` proxy.
+pub fn Proxy.with_https(move p: Proxy, url: str) -> Proxy {
+    text_wipe(std.mem.replace(mut p.https, .Some(url.clone())))
+    move p
+}
+
 /// Reaches `hosts` directly too. Each is a name, which stands for the names below it as well, an address, a block such as `10.0.0.0/8`, or `*` for every host.
 pub fn Proxy.with_bypass(move p: Proxy, hosts: [str]) -> Proxy {
     for h in hosts { p.bypass.push(h.clone()) }
     move p
 }
 
+/// Overwrites any proxy URLs (including inline short strings) and clears them to `.None`. Use when a `Proxy` will not be moved into [[ClientWith]].
+pub fn Proxy.wipe(mut p: Proxy) {
+    text_wipe(std.mem.replace(mut p.http, .Some("")))
+    p.http = .None
+    text_wipe(std.mem.replace(mut p.https, .Some("")))
+    p.https = .None
+}
+
 /// Leaves the URLs out, because they can hold a password.
 impl std.Show for Proxy {
-    fn show(p: Proxy, mut s: str) { s.push(if p.http is .None && p.https is .None { "Proxy.none" } else { "Proxy.(hidden)" }) }
+    fn show(p: Proxy, mut s: str) {
+        s.push(if p.http is .None && p.https is .None {
+            if p.bypass.is_empty() { "Proxy.none" } else { "Proxy.none(bypass)" }
+        } else {
+            "Proxy.(hidden)"
+        })
+    }
 }
 
 /// The value of the first of `names` that is set and not empty.
@@ -54,12 +80,6 @@ priv fn env_first(names: [str]) -> Option<str> needs { std.sys.Env } {
 
 /// The hosts in `text`, which can have commas, spaces or both between them.
 priv fn host_list(text: str) -> Vec<str> { std.text.split_whitespace(text.replace(",", " ")) }
-
-/// Overwrites the URLs. The empty text put in their place covers one that was short enough to be stored inline.
-priv fn proxy_wipe(mut p: Proxy) {
-    text_wipe(std.mem.replace(mut p.http, .Some("")))
-    text_wipe(std.mem.replace(mut p.https, .Some("")))
-}
 
 priv fn text_wipe(move s: Option<str>) {
     if move s is .Some(text) { std.text.zeroize(mut text) }
@@ -120,12 +140,12 @@ priv fn route_parse(text: view str) -> Route from { text } fails { Failure } {
     let .Some(scheme) = scheme_opt else { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
     if authority.contains("/") || has_control(login) { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
     let usual: u16 = if scheme == "https" { 443 } else { 1080 }
-    let .Some((host, port)) = split_proxy_address(address, usual) else { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
+    let .Some((host, port)) = split_proxy_address(address, usual, scheme_end != 0) else { fail .Request(.Connect { detail: "the proxy setting is not a URL that can be used" }) }
     Route { scheme, login, address, host, port }
 }
 
 /// Splits `address` into `(unbracketed host, port)` purely on bytes with no heap allocation.
-priv fn split_proxy_address(address: view str, default_port: u16) -> Option<(view str, u16)> from { address } {
+priv fn split_proxy_address(address: view str, default_port: u16, has_scheme: bool) -> Option<(view str, u16)> from { address } {
     let b: [u8] = address
     if b.is_empty() { return .None }
     if b[0] == '[' {
@@ -142,7 +162,7 @@ priv fn split_proxy_address(address: view str, default_port: u16) -> Option<(vie
         let host: view str = address[1..close]
         return .Some((host, port))
     }
-    if b.len() >= 5 && b[0..5] == b"unix:" { return .None }
+    if !has_scheme && b.len() >= 5 && address[0..5].eq_ignore_ascii_case("unix:") { return .None }
     let colon = std.bytes.find_byte(b, 0, b.len(), ':')
     let port = if colon == b.len() {
         default_port
@@ -348,5 +368,17 @@ priv fn covers(entry: str, name: str, ip: Option<Block>) -> bool {
     name == wanted || name.ends_with(".$wanted")
 }
 
-/// A name in lower case, without the dots or the `*.` that can stand around it.
-priv fn bare_name(s: str) -> str { s.ascii_lower_str().trim_bytes { b => b == '.' || b == '*' } }
+/// A name in lower case, without leading `.` or `*.` and without trailing `.`.
+priv fn bare_name(s: str) -> str {
+    let lower = s.ascii_lower_str()
+    let b: [u8] = lower
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && b[from] == '.' { from += 1 }
+    if to - from >= 2 && b[from] == '*' && b[from + 1] == '.' {
+        from += 2
+        while from < to && b[from] == '.' { from += 1 }
+    }
+    while to > from && b[to - 1] == '.' { to -= 1 }
+    lower[from..to].clone()
+}

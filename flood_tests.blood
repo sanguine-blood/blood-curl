@@ -43,9 +43,10 @@ test "a request that runs out of time in a flood says so" {
     provide { Machine } {
         for (what, proxied, script) in floods() {
             if !proxied { continue }
-            with_loopback([script.clone(), script.clone()]) { lb =>
+            // Pause briefly before flooding so total_ms=10 expires before SETUP_MAX bytes can arrive regardless of watcher tick phase.
+            let delayed: Vec<Act> = [script[0].clone(), script[1].clone(), .Rest(20), script[2].clone()]
+            with_loopback([delayed.clone(), delayed]) { lb =>
                 let (url, config) = into_flood(lb, proxied)
-                // Over long before anybody can tell that this is a flood.
                 let req = http.ClientRequest.get(url).with_timeout(.{ total_ms: 10, ..OFF })
                 provide { ClientWith(move config) } {
                     std.test.assert_eq(what, told([try http.Client.execute(req), http.Client.execute_all([req], 0)[0].clone()]), ["timeout ${http.TimeoutPhase.Total}" for _ in 0..2])

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <execinfo.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,14 +36,15 @@ static void look(void *p, bool goes) {
     if (!p || busy) return;
     busy = true;
     blocks++;
-    /* Spelled out here and cleared again, so that it stands nowhere by itself. */
-    volatile char secret[LENGTH], lower[LENGTH];
+    /* Spelled out here and cleared again, so that it stands nowhere by itself. `b64` is Base64("SECRETMAR"), which appears in every Base64 encoding of 3+ copies of SECRETMARK regardless of alignment. */
+    volatile char secret[LENGTH], lower[LENGTH], b64[12];
     for (int i = 0; i < LENGTH; i++) {
         secret[i] = "TFDSFUNBSL"[i] - 1;
         lower[i] = secret[i] | 32;
     }
+    for (int i = 0; i < 12; i++) b64[i] = "V1WEVlWVUVGT"[i] - 1;
     size_t n = usable_size(p);
-    if (memmem(p, n, (const char *)secret, LENGTH) || memmem(p, n, (const char *)lower, LENGTH)) {
+    if (memmem(p, n, (const char *)secret, LENGTH) || memmem(p, n, (const char *)lower, LENGTH) || memmem(p, n, (const char *)b64, 12)) {
         if (++found > 1 && found < 5) {
             fprintf(stderr, "a secret in %zu bytes, freed here (names need --dev, and llvm-symbolizer on Linux):\n", n);
             print_callers(__builtin_frame_address(0));
@@ -51,6 +53,7 @@ static void look(void *p, bool goes) {
         if (goes) memset(p, 0, n);
     }
     for (int i = 0; i < LENGTH; i++) secret[i] = lower[i] = 0;
+    for (int i = 0; i < 12; i++) b64[i] = 0;
     busy = false;
 }
 
@@ -69,7 +72,7 @@ static void seen_free(void *p) {
 }
 
 static void *seen_realloc(void *p, size_t n) {
-    if (p && n > usable_size(p)) look(p, false);
+    if (p && (n == 0 || n != usable_size(p))) look(p, n == 0);
     return realloc(p, n);
 }
 
@@ -88,7 +91,7 @@ void free(void *p) {
 }
 
 void *realloc(void *p, size_t n) {
-    if (p && n > usable_size(p)) look(p, false);
+    if (p && (n == 0 || n != usable_size(p))) look(p, n == 0);
     return __libc_realloc(p, n);
 }
 

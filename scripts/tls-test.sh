@@ -13,6 +13,7 @@ if ! "$python" -I -c 'import ssl, sys; sys.exit(not (ssl.HAS_TLSv1_3 and ssl.HAS
     echo "tls-test: $python cannot serve TLS 1.3. Name another one in PYTHON." >&2
     exit 1
 fi
+rm -rf "$work/issued" "$work/system" "$work"/*.pem "$work"/*.key "$work"/*.csr "$work/index.txt"* "$work/serial"* "$work/ca.cnf"
 mkdir -p "$work/issued" "$work/system"
 blood --db "$work/store" build tls_check.main -o "$work/client" "$@"
 
@@ -47,28 +48,34 @@ basicConstraints = critical,CA:FALSE
 [elsewhere]
 basicConstraints = critical,CA:FALSE
 subjectAltName = DNS:elsewhere.test' >ca.cnf
-    self_signed trusted authority
-    self_signed other authority
-    self_signed self-signed here_too
-    issued good trusted here_too -1 30
-    issued expired trusted here_too -30 -2
-    issued not-yet trusted here_too 2 30
-    issued elsewhere trusted elsewhere -1 30
-    issued stranger other here_too -1 30
-    # A name that clears the screen of whoever prints it.
-    issued odd trusted unnamed -1 30 "$(printf 'odd\033[2Jname')"
-    "$openssl" ec -in good.key -aes128 -passout pass:secret -out locked.key
-    for authority in trusted other; do cp "$authority.pem" "system/$("$openssl" x509 -hash -noout -in "$authority.pem").0"; done
+    self_signed trusted authority &&
+        self_signed other authority &&
+        self_signed self-signed here_too &&
+        issued good trusted here_too -1 30 &&
+        issued expired trusted here_too -30 -2 &&
+        issued not-yet trusted here_too 2 30 &&
+        issued elsewhere trusted elsewhere -1 30 &&
+        issued stranger other here_too -1 30 &&
+        # A name that clears the screen of whoever prints it.
+        issued odd trusted unnamed -1 30 "$(printf 'odd\033[2Jname')" &&
+        "$openssl" ec -in good.key -aes128 -passout pass:secret -out locked.key || return
+    for authority in trusted other; do
+        local hash
+        hash=$("$openssl" x509 -hash -noout -in "$authority.pem") || return
+        cp "$authority.pem" "system/$hash.0" || return
+    done
 }
 new_key() { "$openssl" ecparam -name prime256v1 -genkey -noout -out "$1.key"; }
 self_signed() { # NAME EXTENSIONS
-    new_key "$1"
-    "$openssl" req -x509 -new -key "$1.key" -subj "/CN=$1" -days 30 -config ca.cnf -extensions "$2" -out "$1.pem"
+    new_key "$1" &&
+        "$openssl" req -x509 -new -key "$1.key" -subj "/CN=$1" -days 30 -config ca.cnf -extensions "$2" -out "$1.pem"
 }
 issued() { # NAME AUTHORITY EXTENSIONS FIRST_DAY LAST_DAY [COMMON_NAME], with days counted from today
-    new_key "$1"
-    "$openssl" req -new -key "$1.key" -subj "/CN=${6:-$1}" -config ca.cnf -out "$1.csr"
-    "$openssl" ca -batch -notext -config ca.cnf -cert "$2.pem" -keyfile "$2.key" -extensions "$3" -startdate "$(day "$4")" -enddate "$(day "$5")" -in "$1.csr" -out "$1.pem"
+    local from to
+    from=$(day "$4") && to=$(day "$5") &&
+        new_key "$1" &&
+        "$openssl" req -new -key "$1.key" -subj "/CN=${6:-$1}" -config ca.cnf -out "$1.csr" &&
+        "$openssl" ca -batch -notext -config ca.cnf -cert "$2.pem" -keyfile "$2.key" -extensions "$3" -startdate "$from" -enddate "$to" -in "$1.csr" -out "$1.pem"
 }
 day() { "$python" -I -c 'import sys, time; print(time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + 86400 * int(sys.argv[1]))))' "$1"; }
 
@@ -104,20 +111,38 @@ client_with() { # NAME [VARIABLE=VALUE...]: runs the part of the client called N
     local name=$1 variable=LD_PRELOAD kind=(-shared -fPIC)
     shift
     if [ "$(uname)" = Darwin ]; then variable=DYLD_INSERT_LIBRARIES kind=(-dynamiclib -undefined dynamic_lookup); fi
-    clang -std=c2x -O1 -fno-omit-frame-pointer -Wall -Wextra -Werror "${kind[@]}" "scripts/tls-check/$name.c" -o "$work/$name.so"
+    rm -f "$work/$name.so" &&
+        clang -std=c11 -O1 -fno-omit-frame-pointer -Wall -Wextra -Werror "${kind[@]}" "scripts/tls-check/$name.c" -o "$work/$name.so" || return
     client "$@" "$variable=$work/$name.so" "$work/client" "$work" "$name"
+}
+client_expect() { # MARKER NAME [VARIABLE=VALUE...]: runs client_with and verifies the interposer destructor printed MARKER.
+    local marker=$1 out
+    shift
+    if out=$(client_with "$@"); then
+        printf '%s\n' "$out"
+        if [[ $out != *"$marker"* ]]; then
+            echo "FAIL  $1 destructor did not print expected marker: $marker" >&2
+            return 1
+        fi
+    else
+        local rc=$?
+        printf '%s\n' "$out"
+        return "$rc"
+    fi
 }
 status=0
 client "$work/client" "$work" || status=$?
 client_with system SYSTEM_CERTS="$work/system" || status=$?
 client_with nap || status=$?
 client_with old || status=$?
-client_with lookup || status=$?
-client_with lookup NO_QUICK_EXIT=1 || status=$?
+client_expect "ok    lookup.c intercepted getaddrinfo" lookup || status=$?
+client_expect "ok    lookup.c blocked QUICK_EXIT" lookup NO_QUICK_EXIT=1 || status=$?
 client_with narrow || status=$?
 client_with late || status=$?
-if [ "$(uname)" = Linux ]; then client_with blunt || status=$?; fi
+if [ "$(uname)" = Linux ]; then client_expect "ok    blunt.c intercepted SSL_get_error" blunt || status=$?; fi
 # The runtime would otherwise keep freed memory to itself. The sanitizers have a `free` of their own.
-if [[ "$*" != *san* ]]; then client_with secrets BLOOD_RT_NOCACHE=1 || status=$?; fi
+if [[ "$*" != *san* ]]; then
+    client_expect "ok    no secret in " secrets BLOOD_RT_NOCACHE=1 || status=$?
+fi
 if [ "$status" -ne 0 ]; then echo "tls-test: failed with status $status. The servers' side is in $work/server.log" >&2; fi
 exit "$status"

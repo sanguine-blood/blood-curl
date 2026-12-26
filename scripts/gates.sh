@@ -31,7 +31,7 @@ gate_watch() { clang -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=thread scr
 # With the strict defaults the examples talk to public servers only, so this is as far as they get without a network.
 gate_example() {
     example fetch.main https://127.0.0.1/ 'private address 127.0.0.1 for 127.0.0.1 is not allowed' &&
-        https_proxy=http://127.0.0.1:1 no_proxy=intranet.example example fetch.proxied.main https://server.test/ 'Failed to connect'
+        https_proxy=http://127.0.0.1:1 no_proxy=intranet.example example fetch.proxied.main https://server.test/ '127.0.0.1 port 1'
 }
 example() { # MAIN URL WORDS: whether the program says WORDS when it is given URL.
     local said
@@ -46,7 +46,7 @@ version() { sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood; }
 # Everything that repeats the version in package.blood.
 gate_version() {
     local version status=0
-    version=$(version)
+    version=$(version) && [[ -n $version ]] || { echo "package.blood: could not read version"; return 1; }
     grep -qF "\"github:sanguine-blood/blood-curl@v$version\"" README.md || { echo "README.md: the install line does not name version $version"; status=1; }
     grep -qxF "priv const USER_AGENT: str = \"blood-curl/$version\"" curl.blood || { echo "curl.blood: USER_AGENT does not name version $version"; status=1; }
     return "$status"
@@ -54,7 +54,9 @@ gate_version() {
 
 # Checks CHANGELOG.md formatting and that package.blood names a version with an entry.
 gate_changelog() {
-    LC_ALL=C awk -v version="$(version)" '
+    local version
+    version=$(version) && [[ -n $version ]] || { echo "package.blood: could not read version"; return 1; }
+    LC_ALL=C awk -v version="$version" '
         function wrong(what) { printf "CHANGELOG.md:%d: %s\n", NR, what; bad = 1 }
         function newer(a, b,  x, y, i) {
             split(a, x, "."); split(b, y, ".")
@@ -65,7 +67,7 @@ gate_changelog() {
         function closed() { if (kind != "" && text && !entries) wrong("what is under \"" kind "\" above is no list"); kind = ""; text = entries = 0 }
         /\r/ { wrong("a carriage return") }
         /^##/ && !/^###/ {
-            closed(); name = $2; inside = name == "Unreleased" || name == version; begins = name == version
+            closed(); name = $2; inside = 1; begins = name != "Unreleased"
             if ($0 !~ /^## (Unreleased|[0-9]+\.[0-9]+\.[0-9]+ - [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])$/) wrong("neither \"## Unreleased\" nor \"## <version> - <date>\"")
             else if (seen[name]++) wrong("a second section for " name)
             else if (name != "Unreleased" && newer(name, version)) wrong("a section for " name ", and package.blood names " version)
@@ -76,7 +78,7 @@ gate_changelog() {
         begins {
             begins = 0
             if (/^Tested with Blood [0-9]+\.[0-9]+\.[0-9]+\.$/) next
-            wrong("the section for " version " does not begin with \"Tested with Blood <release>.\"")
+            wrong("the section for " name " does not begin with \"Tested with Blood <release>.\"")
         }
         /^### / {
             closed(); kind = substr($0, 5)
@@ -96,15 +98,16 @@ gate_changelog() {
 
 # The code in the README is that of the examples. Only what a member of a workspace has to do differently is not the same: it depends by path and leaves the grants to workspace.blood.
 gate_readme() {
-    local status=0
-    block 1 | sed -e "s|\.Git { url: \"[^\"]*@v$(version)\" }|.Path { path: \"../..\" }|" -e '/^    grants: \[$/,/^    \]$/d' | same examples/fetch/package.blood || status=1
-    grants <workspace.blood >"$logs/grants"
+    local version status=0
+    version=$(version) && [[ -n $version ]] || { echo "package.blood: could not read version"; return 1; }
+    block 1 | sed -e "s|\.Git { url: \"[^\"]*@v$version\" }|.Path { path: \"../..\" }|" -e '/^    grants: \[$/,/^    \]$/d' | same examples/fetch/package.blood || status=1
+    grants <workspace.blood >"$logs/grants" || status=1
     block 1 | grants | same workspace.blood "$logs/grants" || status=1
     block 2 | same examples/fetch/main.blood || status=1
     block 3 | same examples/fetch/proxied.blood || status=1
     # The table has a row for each setting, which starts with its name and its default.
     # shellcheck disable=SC2016 # those are the backquotes of Markdown
-    sed -n 's/^    pub \([a-z_]*\): .* = \(.*\)$/| `\1` | `\2` /p' curl.blood | sed 's/`USER_AGENT`/this library and its version/' >"$logs/settings"
+    sed -n 's/^    pub \([a-z_]*\): .* = \(.*\)$/| `\1` | `\2` /p' curl.blood | sed 's/`USER_AGENT`/this library and its version/' >"$logs/settings" || status=1
     # shellcheck disable=SC2016
     grep '^| `' README.md | cut -d '|' -f 1-3 | same curl.blood "$logs/settings" || status=1
     return "$status"
@@ -115,7 +118,7 @@ grants() { sed -n '/^    grants: \[$/,/^    \]$/p'; }
 
 gate_sizes() {
     local long
-    long=$(find . \( -name .git -o -name .blood -o -name target \) -prune -o -type f \( -name '*.blood' -o -name '*.[ch]' -o -name '*.py' -o -name '*.sh' \) -print0 | xargs -0 wc -l | awk '$1 > 600 && $2 != "total"')
+    long=$(find . \( -name .git -o -name .blood -o -name target \) -prune -o -type f \( -name '*.blood' -o -name '*.[ch]' -o -name '*.py' -o -name '*.sh' \) -print0 | xargs -0 wc -l | awk '$1 > 600 && $2 != "total"') || return 1
     [ -z "$long" ] || { printf 'longer than 600 lines:\n%s\n' "$long"; return 1; }
 }
 
@@ -131,8 +134,8 @@ run() { # GATE
 mkdir -p "$logs"
 : >"$logs/passed"
 blood pkg fetch >"$logs/fetch.log" 2>&1 || { cat "$logs/fetch.log"; exit 1; }
-cores=$(getconf _NPROCESSORS_ONLN)
-gates=$(declare -F | sed -n 's/^declare -f gate_//p')
+cores=$(getconf _NPROCESSORS_ONLN) || cores=1
+gates=$(declare -F | sed -n 's/^declare -f gate_//p') && [[ -n $gates ]] || { echo "gates: could not enumerate gates" >&2; exit 1; }
 # Gives each gate a process group, so that none goes on when this script is stopped.
 set -m
 stop() {

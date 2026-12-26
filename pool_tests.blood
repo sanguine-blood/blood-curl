@@ -55,6 +55,7 @@ test "a second try has only what is left of the total" {
         with_loopback([[.Take, reply("a"), .Take, .Rest(600)], [.Take, .Rest(600), reply("b"), .Drain]]) { lb =>
             let _ = http.Client.get(lb.url("/"))?
             assert told([try http.Client.execute(http.ClientRequest.get(lb.url("/")).with_timeout(.{ total_ms: 900, ..OFF }))]) == ["timeout ${http.TimeoutPhase.Total}"]
+            assert lb.connections() == 2
         }?
     }
 }
@@ -310,6 +311,10 @@ test "an engine that cannot watch its sockets any more is not kept" {
         let len = HIGH_WATER + 40_000
         for breaks in [false, true] {
             with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nContent-Length: $len\r\n\r\n"), .Pour(len), .Drain]]) { lb =>
+                // A plain socket takes the place of the queue, which can watch nothing.
+                let dummy = listen()?
+                let raw_dummy = std.os.into_raw(move dummy)
+                defer fd_close(std.os.from_raw(raw_dummy))
                 let req = http.ClientRequest.get(lb.url("/"))
                 let (x, head) = exchange_open(engine_open()?, req, request_check(req, local())?, local(), .None)?
                 let Head { .. } = move head
@@ -318,8 +323,7 @@ test "an engine that cannot watch its sockets any more is not kept" {
                     engine_turn(mut x.engine) ?? ()
                     engine_sleep(mut x.engine, limit_in(5, .Total)) ?? ()
                 }
-                // Standard input takes the place of the queue, which can watch nothing.
-                if breaks { std.test.assert_eq("the queue is replaced", (std.test.TrapChild.dup2(0, Native.engine_queue(x.engine.raw)) ?? -1) >= 0, true) }
+                if breaks { std.test.assert_eq("the queue is replaced", (std.test.TrapChild.dup2(raw_dummy, Native.engine_queue(x.engine.raw)) ?? -1) >= 0, true) }
                 let _ = transfer_read(mut x.flight.transfer, len)
                 // Older releases need more than one turn for the rest.
                 for _ in 0..20 {
@@ -330,6 +334,62 @@ test "an engine that cannot watch its sockets any more is not kept" {
                 let kept = exchange_finish(move x)
                 std.test.assert_eq("$breaks", kept is .Some(_), !breaks)
                 if move kept is .Some(e) { engine_close(move e) }
+            }?
+        }
+    }
+}
+
+test "an unsound engine rejects new transfers and wakes reads at once" {
+    provide { Machine, std.test.TrapChild } {
+        let len = HIGH_WATER + 40_000
+        with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nContent-Length: $len\r\n\r\n"), .Pour(len), .Drain]]) { lb =>
+            let req = http.ClientRequest.get(lb.url("/"))
+            let (x, head) = exchange_open(engine_open()?, req, request_check(req, local())?, local(), .None)?
+            let Head { .. } = move head
+            defer exchange_close(move x)
+            while transfer_look(x.flight.transfer).waiting < HIGH_WATER {
+                engine_turn(mut x.engine)?
+                engine_sleep(mut x.engine, limit_in(5, .Total))?
+            }
+            let null_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let raw_null = std.os.into_raw(move null_fd)
+            defer fd_close(std.os.from_raw(raw_null))
+            // Replace the queue with a socket that cannot watch fds, then drain the paused body to trip `e->broken` outside `engine_turn`.
+            std.test.assert_eq("queue replaced", (std.test.TrapChild.dup2(raw_null, Native.engine_queue(x.engine.raw)) ?? -1) >= 0, true)
+            let _ = exchange_read(mut x, len)?
+            assert !Native.engine_sound(x.engine.raw)
+            assert Native.engine_due(x.engine.raw) == 0
+            // Starting another transfer on an unsound engine must fail immediately.
+            let extra = transfer_open()?
+            defer transfer_close(move extra)
+            assert (try transfer_start(mut extra, mut x.engine)) is .Err(.Request { kind: .Transport { .. } })
+            // Reading on with no timeout must fail immediately as Transport once buffered bytes drain, rather than hanging in `engine_sleep`.
+            let failed = scope {
+                let tok = std.tasks.scope_token()
+                let guard = fork { cancel_soon(tok) }
+                let ok = loop {
+                    match try exchange_read(mut x, len) {
+                        .Ok(chunk) if !chunk.done => continue
+                        .Ok(_) => break false
+                        .Err(.Request { kind: .Transport { .. } }) => break true
+                        .Err(_) => break false
+                    }
+                }
+                std.tasks.Task.join_ok(move guard)
+                ok
+            }
+            assert failed
+        }?
+    }
+}
+
+test "a reused connection that closes after an interim 1xx head is not retried" {
+    provide { Machine, ClientWith(local()) } {
+        for interim in ["HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"] {
+            with_loopback([[.Take, reply("first"), .Take, send(interim)], [.Take, reply("retried"), .Drain]]) { lb =>
+                assert http.Client.get(lb.url("/1"))?.body == b"first"
+                let got = try http.Client.get(lb.url("/2"))
+                std.test.assert_eq(interim, (got is .Err(e) && kind_of(e) == "transport", lb.connections()), (true, 1))
             }?
         }
     }

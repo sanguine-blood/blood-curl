@@ -341,6 +341,14 @@ def drop(conn, _):
         threading.Event().wait(0.05)
 
 
+def socks5_deny(conn, _):
+    """Requests SOCKS5 username/password auth so libcurl formats the secret credentials, then rejects them."""
+    if conn.recv(64):
+        conn.sendall(b"\x05\x02")
+        if conn.recv(512):
+            conn.sendall(b"\x01\x01")
+
+
 def tunnel(conn, _):
     """A proxy for CONNECT. Every name leads back to this machine. Nobody who shows a certificate is let through, because clients should not show theirs to a proxy. The status is one that a client would not mistake for the server's own."""
     head = b""
@@ -447,6 +455,7 @@ lines = [
     serve("drop-1.2", context("good", newest=V.TLSv1_2), drop),
     serve("drop-1.3", context("good", oldest=V.TLSv1_3), drop),
     serve("proxy", None, tunnel),
+    serve("socks5-deny", None, socks5_deny),
     serve("tls-proxy", context("good", clients=ssl.CERT_OPTIONAL), tunnel),
     serve("tls-proxy-1.2", context("good", newest=V.TLSv1_2), tunnel),
     serve("tls-proxy-elsewhere", context("elsewhere"), tunnel),

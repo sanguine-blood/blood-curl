@@ -72,7 +72,7 @@ priv fn batch_open(max_in_flight: u64) -> Batch needs { Native, std.sys.Poll } f
     let most = if max_in_flight == 0 { http.CLIENT_DEFAULT_BATCH_MAX_IN_FLIGHT } else { max_in_flight }
     let engine = engine_open()?
     errdefer engine_close(move engine)
-    engine_host_limit(mut engine, http.CLIENT_DEFAULT_BATCH_CONNS_PER_HOST)?
+    engine_host_limit(mut engine, std.num.min(http.CLIENT_DEFAULT_BATCH_CONNS_PER_HOST, std.u32.MAX.to_u64()).to_u32())?
     Batch { engine, live: Vec.new_linear(), most, held: 0, fresh_from: 0, started_ns, servers: [] }
 }
 
@@ -103,20 +103,26 @@ priv fn batch_drive(mut b: Batch, config: Config, reqs: [http.ClientRequest], mu
     b.servers = batch_servers(queue, reqs, b.started_ns)
     let next: u64 = 0
     loop {
-        for i in next..queue.len() {
-            if b.live.len() >= b.most { break }
-            if queue[i].started || queue[i].server is .Some(s) && b.servers[s].until_ns != 0 { continue }
-            queue[i].started = true
-            let q = queue[i]
-            if (try batch_start(mut b, q.at, reqs[q.at], q.target, config, false, q.server)) is .Err(f) { out[q.at] = failed(reqs[q.at], move f) }
-        }
-        while next < queue.len() && queue[next].started { next += 1 }
+        if !Native.engine_sound(b.engine.raw) { engine_check(4)? }
+        batch_fill(mut b, mut queue, mut next, config, reqs, mut out)
         if batch_expire_fresh(mut b, reqs, mut out) && next < queue.len() { continue }
         if b.live.len() == 0 { break }
         engine_turn(mut b.engine)?
         b.fresh_from = b.live.len()
         if !batch_collect(mut b, config, reqs, mut out) { engine_sleep(mut b.engine, batch_limit(b))? }
     }
+}
+
+/// Starts as many queued requests as `b.most` and per-server lead gates allow.
+priv fn batch_fill(mut b: Batch, mut queue: Vec<Queued>, mut next: u64, config: Config, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) needs { Native } {
+    for i in next..queue.len() {
+        if b.live.len() >= b.most { break }
+        if queue[i].started || queue[i].server is .Some(s) && b.servers[s].until_ns != 0 { continue }
+        queue[i].started = true
+        let q = queue[i]
+        if (try batch_start(mut b, q.at, reqs[q.at], q.target, config, false, q.server)) is .Err(f) { out[q.at] = failed(reqs[q.at], move f) }
+    }
+    while next < queue.len() && queue[next].started { next += 1 }
 }
 
 /// The requests to send, in the order to start them: the first to each server, then the second to each, and so on, so that a server with many does not hold up the others. A request that must not go out gets its answer here.
@@ -171,7 +177,7 @@ priv fn batch_start(mut b: Batch, at: u64, req: http.ClientRequest, target: http
     if !fresh && server is .Some(s) && b.servers[s].leads > 0 {
         b.servers[s].leads -= 1
         let now = std.sync.wait_clock_ns()
-        b.servers[s].until_ns = now + server_head_start_ns(b.servers[s], now)
+        b.servers[s].until_ns = now.saturating_add(server_head_start_ns(b.servers[s], now))
     }
 }
 
@@ -198,17 +204,22 @@ priv fn batch_expire_fresh(mut b: Batch, reqs: [http.ClientRequest], mut out: Ve
 priv fn batch_collect(mut b: Batch, config: Config, reqs: [http.ClientRequest], mut out: Vec<Option<Result<http.ClientResponse, http.ClientError>>>) -> bool needs { Native } {
     let changed = false
     let i: u64 = 0
-    while i < b.live.len() {
+    // Snapshot the current count so stale retries appended below are not stepped before their first engine turn.
+    let end = b.live.len()
+    while i < end {
         let req = reqs[b.live[i].at]
         let connecting = b.live[i].flight.connecting
+        let was_headed = b.live[i].headed
         let step = try member_step(mut b.live[i], req, config, mut b.held, b.engine.turned_ns)
         if connecting && b.live[i].server is .Some(s) && server_learns(mut b.servers[s], b.live[i].flight, step is .Ok(false)) { changed = true }
+        server_note_head(mut b.servers, b.live[i], was_headed)
         if step is .Ok(false) {
             i += 1
             continue
         }
         changed = true
         let .Some(m) = b.live.try_remove(i) else { break }
+        end -= 1
         if i < b.fresh_from { b.fresh_from -= 1 }
         let at = m.at
         match move step {
@@ -219,8 +230,11 @@ priv fn batch_collect(mut b: Batch, config: Config, reqs: [http.ClientRequest], 
                     let target = m.flight.target.clone()
                     let server = m.server
                     member_close(move m)
-                    // It cannot come back stale, since only a connection that was used before can be.
-                    if (try batch_start(mut b, at, req, target, config, true, server)) is .Err(e) { out[at] = failed(req, move e) }
+                    // Do not queue a retry on an unsound engine; batch_drive will fail the batch on the next check.
+                    if Native.engine_sound(b.engine.raw) {
+                        // It cannot come back stale, since only a connection that was used before can be.
+                        if (try batch_start(mut b, at, req, target, config, true, server)) is .Err(e) { out[at] = failed(req, move e) }
+                    }
                 } else {
                     // The caller has not seen the head.
                     out[at] = .Some(.Err(failure_error(move f, req.method, req.url, m.flight.status, m.headers)))
@@ -232,7 +246,12 @@ priv fn batch_collect(mut b: Batch, config: Config, reqs: [http.ClientRequest], 
     changed
 }
 
-/// Takes in what has become of `f`, which was still being connected and may `go_on`. Whether that lets others start.
+/// Learns HTTP/2 sharing from the final head on TLS backends where ALPN is not queried at connect time.
+priv fn server_note_head(mut servers: Vec<Server>, m: Member, was_headed: bool) needs { Native } {
+    if !was_headed && m.headed && m.server is .Some(s) && transfer_look(m.flight.transfer).shares != 0 { servers[s].shares = true }
+}
+
+/// Takes in what has become of `f`, which was still being connected and may `goes_on`. Whether that lets others start.
 priv fn server_learns(mut s: Server, f: Flight, goes_on: bool) -> bool needs { Native } {
     let waited = s.until_ns != 0
     let done = !f.connecting || waited && std.sync.wait_clock_ns() >= s.until_ns

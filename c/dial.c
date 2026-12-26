@@ -36,29 +36,35 @@ bool blood_curl_address_private(const uint8_t *address, size_t n) {
 
 void blood_curl_transfer_public_only(bc_transfer *t, const uint8_t *proxy, size_t n, uint16_t port) {
     char text[INET6_ADDRSTRLEN] = "";
-    if (n > 0 && n < sizeof text) memcpy(text, proxy, n);
     t->public_only = true;
+    if (n > 0 && memchr(proxy, 0, n)) {
+        t->proxy_port = 0;
+        t->proxy_len = 0;
+        return;
+    }
+    if (n > 0 && n < sizeof text) memcpy(text, proxy, n);
     t->proxy_port = port;
     t->proxy_len = inet_pton(AF_INET, text, t->proxy) == 1 ? 4 : inet_pton(AF_INET6, text, t->proxy) == 1 ? 16 : 0;
 }
 
 const char *blood_curl_transfer_refused(const bc_transfer *t) { return t->refused; }
 
-/* Whether the transfer may not connect to `sa`. Notes the address if so. */
-static bool refuses(bc_transfer *t, const struct sockaddr *sa) {
+/* Whether the transfer may not connect to `to`. Notes the address if so. */
+static bool refuses(bc_transfer *t, const struct curl_sockaddr *to) {
     if (!t->public_only) return false;
+    const struct sockaddr *sa = &to->addr;
     const void *address = NULL;
     size_t n = 0;
     uint16_t port = 0;
-    if (sa->sa_family == AF_INET) {
-        const struct sockaddr_in *to = (const void *)sa;
-        address = &to->sin_addr;
-        port = ntohs(to->sin_port);
+    if (to->family == AF_INET && sa->sa_family == AF_INET && to->addrlen >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in = (const void *)sa;
+        address = &in->sin_addr;
+        port = ntohs(in->sin_port);
         n = 4;
-    } else if (sa->sa_family == AF_INET6) {
-        const struct sockaddr_in6 *to = (const void *)sa;
-        address = &to->sin6_addr;
-        port = ntohs(to->sin6_port);
+    } else if (to->family == AF_INET6 && sa->sa_family == AF_INET6 && to->addrlen >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in = (const void *)sa;
+        address = &in->sin6_addr;
+        port = ntohs(in->sin6_port);
         n = 16;
     }
     if (!blood_curl_address_private(address, n)) return false;
@@ -69,11 +75,12 @@ static bool refuses(bc_transfer *t, const struct sockaddr *sa) {
 }
 
 curl_socket_t bc_dial(void *user, curlsocktype purpose, struct curl_sockaddr *to) {
-    (void)purpose;
     bc_transfer *t = user;
     t->looking_up = false;
+    /* Detaches `t` from any previous shared connection so watch.c cannot cut that one off while this attempt dials. */
     t->ends[0] = '\0';
-    if (refuses(t, &to->addr) || !bc_transfer_may_go_out(t)) return CURL_SOCKET_BAD;
+    if (purpose != CURLSOCKTYPE_IPCXN || refuses(t, to) || !bc_transfer_may_go_out(t)) return CURL_SOCKET_BAD;
+    /* Clears any refusal or allocation fault recorded on an earlier address of the same host. */
     t->fault = BC_FAULT_NONE;
     t->refused[0] = '\0';
     t->dialled = true;
@@ -82,15 +89,18 @@ curl_socket_t bc_dial(void *user, curlsocktype purpose, struct curl_sockaddr *to
 #ifdef SOCK_CLOEXEC
     int fd = socket(to->family, to->socktype | SOCK_CLOEXEC, to->protocol);
 #else
+    bc_fork_lock();
     int fd = socket(to->family, to->socktype, to->protocol);
     if (fd >= 0) {
         int rc;
         do { rc = fcntl(fd, F_SETFD, FD_CLOEXEC); } while (rc < 0 && errno == EINTR);
         if (rc < 0) {
             close(fd);
-            return CURL_SOCKET_BAD;
+            fd = CURL_SOCKET_BAD;
         }
     }
+    bc_fork_unlock();
+    if (fd == CURL_SOCKET_BAD) return CURL_SOCKET_BAD;
 #endif
     if (fd < 0 || bc_socket_opened(t->home, fd, t)) return fd;
     t->fault = BC_FAULT_MEMORY;

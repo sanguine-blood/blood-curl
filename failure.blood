@@ -81,17 +81,18 @@ priv fn failure_of(p: Progress, message: str, u: http.Url) -> Failure {
     if p.code == 5 { return .Request(.Connect { detail: if message.starts_with("Unsupported proxy") { "libcurl cannot read the proxy setting" } else { "libcurl cannot find the proxy's address" } }) }
     if message.starts_with("Unsupported proxy") { return .Request(.Connect { detail: "this libcurl does not support that kind of proxy (libcurl error ${p.code})" }) }
     let detail = failure_detail(p, message)
+    let bad_header = message.contains("header field was received")
     if p.head != 0 {
-        // CURLE_BAD_FUNCTION_ARGUMENT, which a broken trailer gets, and CURLE_RECV_ERROR about a chunk. Everything else is a body that ended too soon.
-        let garbled = p.fault == FAULT_HEAD_SIZE || p.code == 43 || p.code == 56 && message.contains("chunk")
+        // Malformed trailers (CURLE_BAD_FUNCTION_ARGUMENT, oversized single lines, nghttp2 header errors) and broken chunks. Everything else is a body that ended too soon.
+        let garbled = p.fault == FAULT_HEAD_SIZE || p.code is 8 | 43 | 61 | 100 || (p.code == 27 && p.fault != FAULT_MEMORY) || p.code == 56 && message.contains("chunk") || bad_header
         return if garbled { .Malformed { detail } } else { .Request(.BodyRead { detail }) }
     }
-    if p.fault is FAULT_HEAD_SIZE | FAULT_CODING { return .Malformed { detail } }
+    if p.fault is FAULT_HEAD_SIZE | FAULT_CODING || bad_header { return .Malformed { detail } }
     // CURLE_GOT_NOTHING, CURLE_SEND_ERROR, CURLE_RECV_ERROR, and for a connection with HTTP/2 that closes, CURLE_HTTP2 or in libcurl 7 CURLE_PARTIAL_FILE, CURLE_HTTP2_STREAM and even CURLE_OK. The two before the last are also what a request gets that the server breaks off by itself.
     let lost = p.code is 0 | 16 | 52 | 55 | 56 || p.code is 18 | 92 && message.contains("end of the underlying stream")
-    // A server that has flooded us once would do it again.
-    if lost && p.reused != 0 && p.head_len == 0 && p.fault != FAULT_FLOOD { return .Stale { detail } }
-    if tls_failed(p.code, message) { return .Request(.Tls { kind: tls_kind(p.code, p.verify, message), detail }) }
+    // A server that has flooded us once would do it again, and one that already sent an interim 1xx head has already received the request.
+    if lost && p.reused != 0 && p.head_len == 0 && p.answered == 0 && p.fault != FAULT_FLOOD { return .Stale { detail } }
+    if tls_failed(p.code, p.sent, message) { return .Request(.Tls { kind: tls_kind(p.code, p.verify, message), detail }) }
     match p.code {
         // CURLE_UNSUPPORTED_PROTOCOL: a scheme this libcurl was built without or, after sending, a reply without a status line.
         1 => if p.sent != 0 { .Malformed { detail } } else { .Request(.Tls { kind: .Disabled, detail }) }
@@ -101,19 +102,20 @@ priv fn failure_of(p: Progress, message: str, u: http.Url) -> Failure {
         7 | 28 | 97 => .Request(.Connect { detail })
         // CURLE_SEND_ERROR, CURLE_RECV_ERROR: a proxy that hangs up on us or will not connect us to the server.
         55 | 56 if p.sent == 0 => .Request(.Connect { detail })
-        // CURLE_WEIRD_SERVER_REPLY, CURLE_BAD_CONTENT_ENCODING, CURLE_TOO_LARGE
-        8 | 61 | 100 => .Malformed { detail }
+        // CURLE_WEIRD_SERVER_REPLY, CURLE_BAD_FUNCTION_ARGUMENT (after sending, e.g. broken response header), CURLE_BAD_CONTENT_ENCODING, CURLE_TOO_LARGE
+        8 | 43 | 61 | 100 => .Malformed { detail }
         // CURLE_OUT_OF_MEMORY, which is also what libcurl 7.80 calls a header line of more than 100 KiB.
-        27 if p.sent != 0 => .Malformed { detail }
+        27 if p.sent != 0 && p.fault != FAULT_MEMORY => .Malformed { detail }
         _ => .Request(.Transport { detail })
     }
 }
 
 /// Whether TLS is to blame.
-priv fn tls_failed(code: i32, message: str) -> bool {
+priv fn tls_failed(code: i32, sent: u8, message: str) -> bool {
     match code {
-        // Every CURLcode that names SSL, and CURLE_BAD_FUNCTION_ARGUMENT, which newer releases give for a private key they cannot use.
-        4 | 35 | 43 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => true
+        // Every CURLcode that names SSL, CURLE_NOT_BUILT_IN (after unsupported proxy errors are handled above), and CURLE_BAD_FUNCTION_ARGUMENT before sending (which newer releases give for a private key they cannot use).
+        4 | 35 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => true
+        43 if sent == 0 => true
         // CURLE_SEND_ERROR, CURLE_RECV_ERROR. A TLS 1.3 server that turns our certificate down says so only after we have sent the request.
         55 | 56 => message.contains("SSL routines") && !message.contains("unexpected eof")
         _ => false

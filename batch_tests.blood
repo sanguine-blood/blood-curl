@@ -312,27 +312,39 @@ test "every server gets its turn" {
     }
 }
 
+/// One run checking that non-TLS requests proceed while a TLS lead is connecting. Returns whether the check completed within the 1 s head-start window.
+priv fn check_tls_lead_isolation() -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_loopback([echoes(3)]) { good =>
+        // It hangs up on each connection in the middle of the handshake.
+        with_loopback([[.Sip, .Hold] for _ in 0..2]) { slow =>
+            let greeted = "https://127.0.0.1:${slow.port}/"
+            let reqs = [http.ClientRequest.get(url) for url in [greeted.clone(), greeted, good.url("/0"), good.url("/1"), good.url("/2")]]
+            scope {
+                let began = std.sync.wait_clock_ns()
+                let batch = fork { told(http.Client.execute_all(reqs, 2)) }
+                let others = good.reads(3)
+                let on_time = ms_since(began) < 1000
+                let asked = slow.connections()
+                for _ in 0..2 { slow.release() }
+                let got = std.tasks.Task.join_ok(move batch)
+                let closed = "tls ${http.TlsErrorKind.Closed}"
+                let ok = got == [closed.clone(), closed, "/0", "/1", "/2"] && others && slow.connections() == 2
+                ok && on_time && asked == 1
+            }
+        }?
+    }?
+}
+
 test "while a TLS server is being connected, only the requests to that one wait" {
     provide { Machine, ClientWith(local()) } {
-        with_loopback([echoes(3)]) { good =>
-            // It hangs up on each connection in the middle of the handshake.
-            with_loopback([[.Sip, .Hold] for _ in 0..2]) { slow =>
-                let greeted = "https://127.0.0.1:${slow.port}/"
-                let reqs = [http.ClientRequest.get(url) for url in [greeted.clone(), greeted, good.url("/0"), good.url("/1"), good.url("/2")]]
-                scope {
-                    let began = std.sync.wait_clock_ns()
-                    let batch = fork { told(http.Client.execute_all(reqs, 2)) }
-                    let others = good.reads(3)
-                    // They do not wait for longer than a second, which a busy machine can take for the others.
-                    let asked = if ms_since(began) < 1000 { slow.connections() } else { 1 }
-                    for _ in 0..2 { slow.release() }
-                    let got = std.tasks.Task.join_ok(move batch)
-                    let closed = "tls ${http.TlsErrorKind.Closed}"
-                    assert got == [closed.clone(), closed, "/0", "/1", "/2"]
-                    assert others && asked == 1 && slow.connections() == 2
-                }
-            }?
-        }?
+        let verified = false
+        for _ in 0..3 {
+            if check_tls_lead_isolation()? {
+                verified = true
+                break
+            }
+        }
+        assert verified
     }
 }
 

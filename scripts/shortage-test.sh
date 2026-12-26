@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the C shim while each allocation fails in turn, while the system refuses to watch a socket, and with few descriptors, under the address and undefined behaviour sanitizers.
+# Runs the C shim while each allocation fails in turn, while the system refuses to watch a socket or set FD_CLOEXEC (on macOS), and with few descriptors, under the address and undefined behaviour sanitizers.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$PWD/target/shortage-test

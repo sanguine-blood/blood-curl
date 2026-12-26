@@ -43,4 +43,11 @@ int SSL_CTX_load_verify_dir(void *into, const char *dir) {
     return ((load *)dlsym(RTLD_NEXT, "SSL_CTX_load_verify_dir"))(into, getenv("SYSTEM_CERTS"));
 }
 
+/* OpenSSL 1.1 uses this function for CAfile and CApath together. */
+typedef int load_locations(void *into, const char *file, const char *dir);
+
+int SSL_CTX_load_verify_locations(void *into, const char *file, const char *dir) {
+    return ((load_locations *)dlsym(RTLD_NEXT, "SSL_CTX_load_verify_locations"))(into, file, dir ? getenv("SYSTEM_CERTS") : NULL);
+}
+
 #endif

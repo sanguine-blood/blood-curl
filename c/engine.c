@@ -70,10 +70,7 @@ static int queue_open(void) { return epoll_create1(EPOLL_CLOEXEC); }
 
 static bool queue_watch(int q, curl_socket_t fd, bool in, bool out) {
     struct epoll_event e = {.events = (in ? EPOLLIN : 0u) | (out ? EPOLLOUT : 0u), .data.fd = fd};
-    if (!in && !out) {
-        epoll_ctl(q, EPOLL_CTL_DEL, fd, &e);
-        return true;
-    }
+    if (!in && !out) return epoll_ctl(q, EPOLL_CTL_DEL, fd, &e) == 0 || errno == ENOENT || errno == EBADF;
     return epoll_ctl(q, EPOLL_CTL_MOD, fd, &e) == 0 || (errno == ENOENT && epoll_ctl(q, EPOLL_CTL_ADD, fd, &e) == 0);
 }
 
@@ -145,7 +142,7 @@ uint32_t blood_curl_version_number(void) {
 }
 
 /* Whether curl is ready for use. If it is not, nobody may go on, since curl would then start by itself, with an allocator that does not wipe. A failure is not remembered: memory or descriptors can be back by the next call. */
-static bool start_curl(void) {
+bool bc_start_curl(void) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static bool ready;
     pthread_once(&named, pick_and_name);
@@ -183,7 +180,7 @@ static int on_timer(CURLM *multi, long ms, void *user) {
 }
 
 bc_engine *blood_curl_engine_new(void) {
-    if (!start_curl()) return NULL;
+    if (!bc_start_curl()) return NULL;
     bc_engine *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     bc_watch_add(e);
@@ -246,6 +243,7 @@ static CURLMcode socket_action(bc_engine *e, curl_socket_t fd, int events) {
 }
 
 CURLMcode blood_curl_engine_turn(bc_engine *e) {
+    if (e->broken) return CURLM_INTERNAL_ERROR;
     bc_call c;
     bc_call_enter(&c, e);
     CURLMcode rc = CURLM_OK;
@@ -256,7 +254,7 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
     /* Asked on every turn, since a kqueue without events left still reads as ready to whoever waits on it until it has said so. The turn ends when the first sockets come round again, since a fast server would otherwise put off the limits. */
     activity mark = {0}, next;
     int64_t from = now_ns(), end = from + TURN_NS;
-    for (unsigned i = 0; rc == CURLM_OK && (i == 0 || from < end); i++) {
+    for (unsigned i = 0; rc == CURLM_OK && !e->broken && (i == 0 || from < end); i++) {
         /* Asking for one at a time puts it behind the others. If they came many at a time and the end of a turn left some over, those would be the last again in the next turn, and never be served while the first are busy. */
         int n = queue_take(e->queue, &next);
         if (n < 0 && errno != EINTR) e->broken = true;
@@ -270,9 +268,9 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
         from = to;
     }
     /* libcurl 8.18 has OpenSSL read ahead. A request that is sent back can leave the answer to another inside, and no socket would tell of that. */
-    for (unsigned pass = 0; rc == CURLM_OK && e->refused && (pass == 0 || from < end); pass++) {
+    for (unsigned pass = 0; rc == CURLM_OK && !e->broken && e->refused && (pass == 0 || from < end); pass++) {
         e->refused = false;
-        for (size_t i = e->socket_count; rc == CURLM_OK && i-- > 0;)
+        for (size_t i = e->socket_count; rc == CURLM_OK && !e->broken && i-- > 0;)
             if (i < e->socket_count && e->sockets[i].fd >= 0) rc = socket_action(e, e->sockets[i].fd, CURL_CSELECT_IN);
         from = now_ns();
     }
@@ -285,7 +283,7 @@ CURLMcode blood_curl_engine_turn(bc_engine *e) {
 bool blood_curl_engine_sound(const bc_engine *e) { return !e->broken; }
 
 uint64_t blood_curl_engine_due(const bc_engine *e) {
-    if (e->refused) return 0;
+    if (e->broken || e->refused) return 0;
     if (e->due_ns < 0) return UINT64_MAX;
     int64_t left = e->due_ns - now_ns();
     return left > 0 ? (uint64_t)left : 0;

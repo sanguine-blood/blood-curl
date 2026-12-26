@@ -10,12 +10,12 @@ priv linear struct Head {
     open_ended: bool
 }
 
-/// Reads the head of an answer to `method` as libcurl passes it on: a status line, header lines and an empty line. Values stay bytes, order and repeats are kept, and a folded line joins the one above it with a space.
-priv fn head_parse(raw: [u8], method: http.Method) -> Head fails { Failure } {
+/// Reads the head of an answer to `method` as libcurl passes it on: a status line, header lines and an empty line. Values stay bytes, order and repeats are kept, and a folded line joins the one above it with a space. `h2` is whether the connection negotiated HTTP/2.
+priv fn head_parse(raw: [u8], method: http.Method, h2: bool = false) -> Head fails { Failure } {
     let headers = http.ClientHeaders.new()
     errdefer headers_wipe(mut headers)
     let at = std.bytes.find_byte(raw, 0, raw.len(), '\n') + 1
-    let status = head_status(raw[0..at - 1]) ?? fail .Malformed { detail: "the response has no valid status line" }
+    let status = head_status(raw[0..at - 1], h2) ?? fail .Malformed { detail: "the response has no valid status line" }
     let name = ""
     let ended = false
     // Never grows, so that no part of a value is left behind in freed memory.
@@ -80,16 +80,17 @@ priv fn head_framing(version: str, status: u16, headers: http.ClientHeaders, met
     fail .Malformed { detail: "the response does not say clearly where its body ends" }
 }
 
-/// The status in `line`, if it is a status line such as `HTTP/1.1 200 OK`. libcurl lets other versions and longer numbers pass.
-priv fn head_status(raw: [u8]) -> Option<u16> {
+/// The status in `raw`, if it is a status line such as `HTTP/1.1 200 OK`. libcurl lets other versions and longer numbers pass.
+priv fn head_status(raw: [u8], h2: bool = false) -> Option<u16> {
     let line = strip_cr(raw)
     let gap = std.bytes.find_byte(line, 0, line.len(), ' ')
     if line.len() < gap + 4 { return .None }
     let version = line[0..gap]
     let reason = line[gap + 4..line.len()]
     if !reason.is_empty() && reason[0] != ' ' { return .None }
-    // The line for HTTP/2 is one that libcurl makes up, without a reason. With one it comes from a server that speaks HTTP/1.1.
-    if !(version == b"HTTP/1.1" || version == b"HTTP/1.0" || version == b"HTTP/2" && trim_ows(reason).is_empty()) { return .None }
+    // The line for HTTP/2 is one that libcurl makes up, without a reason, and is accepted only on a connection that negotiated HTTP/2.
+    let valid_version = if h2 { version == b"HTTP/2" && trim_ows(reason).is_empty() } else { version == b"HTTP/1.1" || version == b"HTTP/1.0" }
+    if !valid_version { return .None }
     let status: u16 = 0
     for digit in line[gap + 1..gap + 4] {
         if digit < '0' || digit > '9' { return .None }

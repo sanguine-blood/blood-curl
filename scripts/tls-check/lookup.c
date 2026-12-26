@@ -3,15 +3,20 @@
 #include <curl/curl.h>
 #include <dlfcn.h>
 #include <netdb.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 typedef int look_up(const char *name, const char *service, const struct addrinfo *hints, struct addrinfo **out);
 typedef const struct curl_easyoption *find_option(const char *name);
+static atomic_long slowed_lookup;
+static atomic_long blocked_quick_exit;
 
 static int slow_look_up(look_up *real, const char *name, const char *service, const struct addrinfo *hints, struct addrinfo **out) {
     if (name && !strcmp(name, "hangs.test")) {
+        slowed_lookup++;
         sleep(2);
         name = "127.0.0.1";
     }
@@ -19,7 +24,25 @@ static int slow_look_up(look_up *real, const char *name, const char *service, co
 }
 
 static const struct curl_easyoption *old_option(find_option *real, const char *name) {
-    return getenv("NO_QUICK_EXIT") && !strcmp(name, "QUICK_EXIT") ? NULL : real(name);
+    if (getenv("NO_QUICK_EXIT") && !strcmp(name, "QUICK_EXIT")) {
+        blocked_quick_exit++;
+        return NULL;
+    }
+    return real(name);
+}
+
+__attribute__((destructor)) static void verify(void) {
+    if (slowed_lookup == 0) {
+        fprintf(stderr, "FAIL  lookup.c never intercepted getaddrinfo\n");
+        _exit(1);
+    }
+    if (getenv("NO_QUICK_EXIT") && blocked_quick_exit == 0) {
+        fprintf(stderr, "FAIL  lookup.c never intercepted QUICK_EXIT under NO_QUICK_EXIT=1\n");
+        _exit(1);
+    }
+    printf("ok    lookup.c intercepted getaddrinfo (%ld calls)\n", (long)slowed_lookup);
+    if (getenv("NO_QUICK_EXIT")) printf("ok    lookup.c blocked QUICK_EXIT (%ld calls)\n", (long)blocked_quick_exit);
+    fflush(stdout);
 }
 
 #ifdef __APPLE__

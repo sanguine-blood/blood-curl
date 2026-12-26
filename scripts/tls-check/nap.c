@@ -17,7 +17,7 @@ static void sleep_an_hour(struct timespec *t) {
 static int nap(clockid_t id, struct timespec *t) {
     int rc = clock_gettime(id, t);
     Dl_info caller;
-    if (id == CLOCK_MONOTONIC_RAW && dladdr(__builtin_return_address(0), &caller) && !strstr(caller.dli_fname, "libcurl")) sleep_an_hour(t);
+    if (id == CLOCK_MONOTONIC_RAW && dladdr(__builtin_return_address(0), &caller) && caller.dli_fname && !strstr(caller.dli_fname, "libcurl")) sleep_an_hour(t);
     return rc;
 }
 

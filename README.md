@@ -61,13 +61,13 @@ pub fn main() needs { std.sys.Env } fails { http.ClientError, std.sys.IoError } 
 }
 ```
 
-This program is in `examples/fetch` too, as `fetch.proxied.main`. It needs `std.sys.Env` for `Proxy.from_env()` alone. These are the fields of `curl.Config`:
+This program is in `examples/fetch` too, as `fetch.proxied.main`. It needs `std.sys.Env` for `Proxy.from_env()` alone. Programs that already provide `std.sys.Host` and `std.tasks.PoolTasks` can provide `curl.Native` directly alongside `curl.Client` or `curl.ClientWith(config)` instead of `curl.System`; providing a client in a helper function outside `main` requires `needs { curl.Native, std.sys.Poll }` and `ffi: Ffi {}` in that package. These are the fields of `curl.Config`:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `allow_http` | `false` | Allows `http://` URLs. |
 | `allow_private_ips` | `false` | Allows addresses that are not public, such as `127.0.0.1` and `10.0.0.1`. A host name is judged by the address that is about to be dialled. Behind a proxy only an address in the URL can be judged. |
-| `proxy` | `Proxy.none()` | `Proxy.url(...)` takes the URL of an HTTP, HTTPS or SOCKS proxy. `Proxy.from_env()` goes by `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy`. `with_bypass([...])` adds hosts to reach directly. |
+| `proxy` | `Proxy.none()` | `Proxy.url(...)` takes the URL of an HTTP, HTTPS or SOCKS proxy. `Proxy.from_env()` goes by `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy`. `with_http(...)` and `with_https(...)` set per-scheme proxies, and `with_bypass([...])` adds hosts to reach directly. |
 | `ca_file` | `.None` | A PEM file of certificate authorities to trust in place of the system's. |
 | `identity` | `.None` | The PEM files of a client certificate and its key. |
 | `min_tls` | `.Tls12` | `.Tls13` refuses TLS 1.2. |
@@ -103,7 +103,7 @@ An `https` answer that says nowhere how long it is has to end with TLS's own goo
 
 With a libcurl before 8.1, an answer over HTTP/2 that has no `Content-Length` can count as complete although its connection broke down in the middle of it. That takes a server that breaks the protocol, or a batch in which other answers from the same server were given up with many megabytes of them still on the way. With a libcurl before 7.88, several large uploads in a batch to one HTTP/2 server can stop on the way until a limit ends them. `http_version: .Http1` avoids both.
 
-Header values, bodies and proxy passwords are overwritten before their memory is freed, except in the buffers of the TLS library. With a libcurl before 8.12, such as the one in macOS, the headers of HTTP/2 requests stay behind too. `http_version: .Http1` avoids that.
+Header values, bodies and proxy passwords moved into `ClientWith` are overwritten before their memory is freed (call `Proxy.wipe` or `Config.wipe` if you clone or discard a config early), except in the buffers of the TLS library. With a libcurl before 8.12, such as the one in macOS, the headers of HTTP/2 requests stay behind too. `http_version: .Http1` avoids that.
 
 If the variable `SSLKEYLOGFILE` is set, libcurl writes the keys of TLS connections to the file that it names, and whoever has them can read what was sent.
 

@@ -90,7 +90,7 @@ test "a status line has a version we know and three digits" {
         ("HTTP/1.1 200 OK\r", .Some(200)),
         ("HTTP/1.0 404\r", .Some(404)),
         ("HTTP/1.1 599", .Some(599)),
-        ("HTTP/2 204 \r", .Some(204)),
+        ("HTTP/2 204 \r", .None),
         ("", .None),
         ("HTTP/1.1", .None),
         ("HTTP/1.1 20", .None),
@@ -101,7 +101,10 @@ test "a status line has a version we know and three digits" {
         ("HTTP/3 200 OK", .None),
         ("ICY 200 OK", .None),
     ]
-    for (line, status) in lines { std.test.assert_eq(line, head_status(std.bytes.of_str(line)), status) }
+    for (line, status) in lines { std.test.assert_eq(line, head_status(std.bytes.of_str(line), false), status) }
+    std.test.assert_eq("h2 ok", head_status(b"HTTP/2 204 \r", true), .Some(204))
+    std.test.assert_eq("h2 reason rejected", head_status(b"HTTP/2 200 OK\r", true), .None)
+    std.test.assert_eq("h1 rejected on h2", head_status(b"HTTP/1.1 200 OK\r", true), .None)
 }
 
 test "a head may be 256 KiB and no larger" {
@@ -199,10 +202,26 @@ test "what comes from outside is cleaned and cut before an error repeats it" {
             }?
         }
     }
-    // nghttp2 quotes the header it objects to.
+    // nghttp2 quotes the header it objects to, and an invalid HTTP/2 header or trailer is malformed rather than retryable.
     let said = "Invalid HTTP header field was received: frame type: 1, stream: 1, name: [Set-Cookie], value: [hunter2]"
-    let e = failure_error(failure_of(Progress { code: 92, sent: 1, done: 1 }, said, http.parse_url("https://a.test/")?), .Get, "")
-    assert std.text.show(e).contains("invalid header") && !std.text.show(e).contains("hunter2")
+    for head in [0u8, 1] {
+        let e = failure_error(failure_of(Progress { code: 92, sent: 1, head, done: 1 }, said, http.parse_url("https://a.test/")?), .Get, "")
+        std.test.assert_eq("nghttp2 head=$head", (kind_of(e), std.text.show(e).contains("invalid header"), !std.text.show(e).contains("hunter2")), ("malformed 0", true, true))
+    }
+    // An oversized single trailer line is malformed, while a real OOM stays a body read failure.
+    let u = http.parse_url("http://a.test/")?
+    for (code, fault, want) in [(100i32, 0u8, "malformed 0"), (27, 0, "malformed 0"), (27, FAULT_MEMORY, "body"), (23, FAULT_MEMORY, "body")] {
+        std.test.assert_eq("trailer $code/$fault", kind_of(failure_error(failure_of(Progress { code, fault, sent: 1, head: 1, done: 1 }, "x", u), .Get, "")), want)
+    }
+    std.test.assert_eq("oom before head", kind_of(failure_error(failure_of(Progress { code: 23, fault: FAULT_MEMORY, sent: 1, done: 1 }, "x", u), .Get, "")), "transport")
+    // CURLE_BAD_FUNCTION_ARGUMENT after sending is a malformed response header, not a TLS client key failure.
+    std.test.assert_eq("code 43 after sent", kind_of(failure_error(failure_of(Progress { code: 43, sent: 1, done: 1 }, "Invalid response header", u), .Get, "")), "malformed 0")
+}
+
+test "an HTTP/1.1 server cannot spoof an HTTP/2 status line" {
+    provide { Machine, ClientWith(local()) } {
+        std.test.assert_eq("spoofed h2", outcome([.Take, send("HTTP/2 200\r\nContent-Length: 2\r\n\r\nhi")], "http")?, "malformed 0")
+    }
 }
 
 test "a reset in the body fails that read and every later one" {

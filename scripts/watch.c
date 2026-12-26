@@ -271,7 +271,7 @@ static void check_turns(void) {
     blood_curl_engine_turn(two);
     expect("and few times more if the one before it falls silent", served[1].times > 0 && served[1].times < 4);
     leaves = NULL;
-    served[1].times = 0;
+    served[0].times = served[1].times = 0;
     blood_curl_engine_free(two);
     serving_ns = 30 * MS;
     turning = e;
@@ -292,15 +292,17 @@ static void check_turns(void) {
     for (int i = 0; i < SOCKETS; i++) never += served[i].times == 0;
     expect("one that takes very long does not take the turn from the others", never == 0);
     expect("an engine without a failure is sound", blood_curl_engine_sound(e));
-    verdict = CURLM_INTERNAL_ERROR;
-    expect("a failure ends a turn", blood_curl_engine_turn(e) == CURLM_INTERNAL_ERROR && !blood_curl_engine_sound(e));
-    verdict = CURLM_OK;
     timeout_calls = 0;
     on_timer(NULL, 0, e);
     blood_curl_engine_turn(e);
     expect("a turn serves curl's timer when due", timeout_calls == 1 && blood_curl_engine_due(e) == UINT64_MAX);
     on_timer(NULL, LONG_MAX, e);
     expect("a huge timer does not overflow", e->due_ns == INT64_MAX && blood_curl_engine_due(e) > 0 && blood_curl_engine_due(e) < UINT64_MAX);
+    verdict = CURLM_INTERNAL_ERROR;
+    expect("a failure ends a turn", blood_curl_engine_turn(e) == CURLM_INTERNAL_ERROR && !blood_curl_engine_sound(e));
+    verdict = CURLM_OK;
+    served[0].times = 0;
+    expect("a broken engine runs no socket action", blood_curl_engine_turn(e) == CURLM_INTERNAL_ERROR && served[0].times == 0);
     blood_curl_engine_free(e);
 
     e = blood_curl_engine_new();
@@ -410,6 +412,7 @@ static void check_setup(void) {
     bc_socket_close(e, fd);
     /* The same number, for a connection that is not the engine's. */
     int again = flooded();
+    if (again != fd && fcntl(fd, F_GETFD) < 0 && dup2(again, fd) == fd) { close(again); again = fd; }
     expect("a socket that has been closed is left alone", again == fd && lasts(e, again, MB));
     close(again);
     fd = flooded();
@@ -471,17 +474,18 @@ static void check_setup(void) {
     blood_curl_transfer_public_only(t, NULL, 0, 0);
     struct curl_sockaddr sa = {.family = AF_INET, .socktype = SOCK_STREAM, .addrlen = sizeof(struct sockaddr_in)};
     struct sockaddr_in *in = (struct sockaddr_in *)&sa.addr;
-    in->sin_family = AF_INET;
-    in->sin_port = htons(80);
-    inet_pton(AF_INET, "127.0.0.1", &in->sin_addr);
+    in->sin_family = AF_INET; in->sin_port = htons(80); inet_pton(AF_INET, "127.0.0.1", &in->sin_addr);
     curl_socket_t bad_fd = bc_dial(t, CURLSOCKTYPE_IPCXN, &sa);
-    t->fault = BC_FAULT_MEMORY;
-    inet_pton(AF_INET, "93.184.216.34", &in->sin_addr);
+    t->fault = BC_FAULT_MEMORY; inet_pton(AF_INET, "93.184.216.34", &in->sin_addr);
     curl_socket_t pub_fd = bc_dial(t, CURLSOCKTYPE_IPCXN, &sa);
     expect("dialling a public address clears a prior refusal and fault", bad_fd == CURL_SOCKET_BAD && pub_fd != CURL_SOCKET_BAD && !t->refused[0] && t->fault == BC_FAULT_NONE);
     if (pub_fd != CURL_SOCKET_BAD) bc_socket_close(e, pub_fd);
-    blood_curl_transfer_free(t);
-    blood_curl_engine_free(e);
+    strcpy(t->error, "bad \xf0\x9f\x98"); bc_transfer_finish(t, CURLE_RECV_ERROR);
+    bool utf8_ok = !strcmp(blood_curl_transfer_error(t), "bad ???");
+    memset(t->error, 'a', sizeof t->error - 3); strcpy(t->error + sizeof t->error - 3, "\xe0\xa0"); bc_transfer_finish(t, CURLE_RECV_ERROR);
+    utf8_ok = utf8_ok && !strcmp(t->error + sizeof t->error - 3, "??") && (strcpy(t->error, "\xe0\xa0X"), bc_transfer_finish(t, CURLE_RECV_ERROR), !strcmp(t->error, "??X"));
+    expect("invalid and boundary-truncated UTF-8 errors are sanitized", utf8_ok);
+    blood_curl_transfer_free(t); blood_curl_engine_free(e);
 }
 
 static void check_silence(void) {
@@ -519,7 +523,7 @@ static void *flooded_engine(void *cut) {
 }
 
 /* What a parent and its child wait for. */
-static atomic_bool forked, child_gone;
+static atomic_bool forked, entered, child_gone;
 
 /* Is on the way to an answer when the process forks, and gets it afterwards. */
 static void *answered_engine(void *lasted) {
@@ -530,6 +534,7 @@ static void *answered_engine(void *lasted) {
     bc_socket_opened(e, fd, t);
     bc_call c;
     bc_call_enter(&c, e);
+    entered = true;
     while (!forked) usleep(1000);
     connected(t, fd);
     while (!child_gone && read(fd, bytes, sizeof bytes) > 0) usleep(2000);
@@ -563,7 +568,7 @@ static void check_thread(void) {
     bool lasted;
     pthread_t answered;
     pthread_create(&answered, NULL, answered_engine, &lasted);
-    usleep(200000);
+    while (!entered) usleep(1000);
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {

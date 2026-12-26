@@ -51,6 +51,8 @@ priv fn transfer_start(mut t: Transfer, mut e: Engine) needs { Native } fails { 
     if code != 0 { fail .Request(.Transport { detail: "libcurl would not start: ${Native.engine_error(code).to_str() ?? ""}" }) }
 }
 
+priv fn transfer_poison(mut t: Transfer) needs { Native } { Native.transfer_poison(t.raw) }
+
 priv fn transfer_look(t: Transfer) -> Progress needs { Native } {
     let p = Progress {}
     Native.transfer_look(t.raw, mut p)
@@ -60,14 +62,16 @@ priv fn transfer_look(t: Transfer) -> Progress needs { Native } {
 /// Takes the final head out: its status line and header lines as they arrived.
 priv fn transfer_head(mut t: Transfer, len: u64) -> Vec<u8> needs { Native } {
     let head = Vec.filled(len, 0u8)
-    let _ = Native.transfer_take_head(t.raw, mut head)
+    let n = Native.transfer_take_head(t.raw, mut head)
+    head.truncate(n)
     head
 }
 
 /// Takes up to `max` body bytes out.
 priv fn transfer_read(mut t: Transfer, max: u64) -> Vec<u8> needs { Native } {
     let data = Vec.filled(std.num.min(max, transfer_look(t).waiting), 0u8)
-    let _ = Native.transfer_read(t.raw, mut data)
+    let n = Native.transfer_read(t.raw, mut data)
+    data.truncate(n)
     data
 }
 

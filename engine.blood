@@ -77,7 +77,7 @@ priv fn engine_close(move e: Engine) needs { Native, std.sys.Poll } {
 }
 
 /// Has curl hold requests back while `n` connections to their server are open.
-priv fn engine_host_limit(mut e: Engine, n: u64) needs { Native } fails { Failure } { engine_check(Native.engine_host_limit(e.raw, n.to_u32()))? }
+priv fn engine_host_limit(mut e: Engine, n: u32) needs { Native } fails { Failure } { engine_check(Native.engine_host_limit(e.raw, n))? }
 
 priv fn engine_check(code: i32) needs { Native } fails { Failure } {
     if code != 0 { fail .Request(.Transport { detail: "libcurl gave up: ${Native.engine_error(code).to_str() ?? ""}" }) }
@@ -96,8 +96,10 @@ priv fn engine_wait(mut e: Engine, limit: Option<Limit>) needs { Native, std.sys
     engine_sleep(mut e, limit)?
 }
 
-/// Sleeps until a socket is ready, curl is due a turn or `limit` comes. Fails if the scope is cancelled.
+/// Sleeps until a socket is ready, curl is due a turn or `limit` comes. Fails if the scope is cancelled or the engine is no longer sound.
 priv fn engine_sleep(mut e: Engine, limit: Option<Limit>) needs { Native, std.sys.Poll } fails { Failure } {
+    // CURLM_INTERNAL_ERROR: a broken engine has stopped watching its sockets and must not sleep on them.
+    if !Native.engine_sound(e.raw) { engine_check(4)? }
     let due = Native.engine_due(e.raw)
     let until: Option<u64> = if due == std.u64.MAX { .None } else { .Some(std.sync.wait_clock_ns().saturating_add(due)) }
     if limit is .Some(l) { until = .Some(std.num.min(until ?? l.at_ns, l.at_ns)) }

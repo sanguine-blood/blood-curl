@@ -26,6 +26,7 @@ priv struct Progress {
     written: u8 = 0
     shares: u8 = 0
     torn: u8 = 0
+    answered: u8 = 0
 }
 
 /// The C functions this package is built on, which [[System]] and [[Host]] provide. Nothing outside the package can call them.
@@ -50,6 +51,7 @@ pub shareable extern service Native {
     priv fn transfer_set_upload(t: TransferRef, bytes: [u8]) -> i32 = "blood_curl_transfer_set_upload";
     priv fn transfer_send_once(t: TransferRef, tls: bool) = "blood_curl_transfer_send_once";
     priv fn transfer_start(t: TransferRef, e: EngineRef) -> i32 = "blood_curl_transfer_start";
+    priv fn transfer_poison(t: TransferRef) = "blood_curl_transfer_poison";
     priv fn transfer_look(t: TransferRef, mut out: Progress) = "blood_curl_transfer_look";
     priv fn transfer_take_head(t: TransferRef, mut out: [u8]) -> u64 = "blood_curl_transfer_take_head";
     priv fn transfer_read(t: TransferRef, mut out: [u8]) -> u64 = "blood_curl_transfer_read";

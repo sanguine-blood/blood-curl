@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #define VERIFY_PEER 1
 #define RECEIVED_SHUTDOWN 2
@@ -22,12 +23,17 @@ static struct {
     const char *(*error_text)(long);
 } tls;
 
-/* Finds the functions in the library that libcurl itself uses, since the program may have loaded another one. */
+/* Finds the functions in the library that libcurl itself uses, since the program may have loaded another one. On macOS two-level namespaces bind curl_easy_init to our linked image; on Linux RTLD_DEFAULT avoids non-PIE PLT stubs, and serves as the fallback for static links. */
 static void find_functions(void) {
     Dl_info curl;
-    if (!dladdr((const void *)curl_easy_init, &curl)) return;
-    void *library = dlopen(curl.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-    if (!library) return;
+    void *library = NULL;
+#ifdef __APPLE__
+    if (dladdr((const void *)curl_easy_init, &curl) && curl.dli_fname) library = dlopen(curl.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+#else
+    void *sym = dlsym(RTLD_DEFAULT, "curl_easy_init");
+    if (dladdr(sym ? sym : (const void *)curl_easy_init, &curl) && curl.dli_fname) library = dlopen(curl.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+#endif
+    if (!library) library = RTLD_DEFAULT;
     *(void **)&tls.get_shutdown = dlsym(library, "SSL_get_shutdown");
     *(void **)&tls.get_alpn = dlsym(library, "SSL_get0_alpn_selected");
     *(void **)&tls.set_verify = dlsym(library, "SSL_CTX_set_verify");
@@ -47,13 +53,29 @@ static ssl *session_of(const bc_transfer *t) {
 }
 
 void bc_tls_meet(bc_transfer *t) {
-    ssl *s = session_of(t);
-    if (!s) return;
+    t->shares = false;
+    t->alpn_known = true;
+    struct curl_tlssessioninfo *session = NULL;
+    pthread_once(&found, find_functions);
+    if (curl_easy_getinfo(t->easy, CURLINFO_TLS_SSL_PTR, &session) || !session || session->backend == CURLSSLBACKEND_NONE) return;
+    if (!session->internals) {
+        char *scheme = NULL;
+        if (!curl_easy_getinfo(t->easy, CURLINFO_SCHEME, &scheme) && scheme && !strcasecmp(scheme, "https")) t->alpn_known = false;
+        return;
+    }
+    if (session->backend != CURLSSLBACKEND_OPENSSL) {
+        t->alpn_known = false;
+        return;
+    }
+    curl_easy_setopt(t->easy, CURLOPT_NOPROGRESS, 0L);
+    if (!tls.get_alpn) {
+        t->alpn_known = false;
+        return;
+    }
     const unsigned char *protocol = NULL;
     unsigned n = 0;
-    if (tls.get_alpn) tls.get_alpn(s, &protocol, &n);
+    tls.get_alpn(session->internals, &protocol, &n);
     t->shares = n == 2 && !memcmp(protocol, "h2", 2);
-    curl_easy_setopt(t->easy, CURLOPT_NOPROGRESS, 0L);
 }
 
 /* Anybody on the way can close a connection under TLS. OpenSSL 3 calls that an error, but LibreSSL and OpenSSL 1.1 leave it to their callers to tell it from the end that a server has signed, and curl does not look. */

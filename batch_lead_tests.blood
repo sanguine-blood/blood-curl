@@ -22,16 +22,17 @@ test "a batch head start respects total_ms when connect_ms is off" {
 
 test "a delayed batch lead caps its head start by the remaining connect time" {
     provide { Machine, ClientWith(local()) } {
-        with_loopback([[.Take, .Rest(700), .Echo, .Drain]]) { slow1 =>
-            with_loopback([[.Take, .Rest(700), .Echo, .Drain]]) { slow2 =>
+        // With connect_ms=2000 and 1600ms delay, a buggy head start computed from started_ns (500ms) would exceed connect_ms, whereas 25% of remaining 400ms (100ms) leaves 300ms margin.
+        with_loopback([[.Take, .Rest(1600), .Echo, .Drain]]) { slow1 =>
+            with_loopback([[.Take, .Rest(1600), .Echo, .Drain]]) { slow2 =>
                 with_loopback([[.Sip, .Hold], []]) { lb =>
                     scope {
                         let url = "https://127.0.0.1:${lb.port}/"
                         let reqs = [
                             http.ClientRequest.get(slow1.url("/0")).with_timeout(OFF),
                             http.ClientRequest.get(slow2.url("/1")).with_timeout(OFF),
-                            http.ClientRequest.get(url).with_timeout(.{ connect_ms: 1000, ..OFF }),
-                            http.ClientRequest.get(url).with_timeout(.{ connect_ms: 1000, ..OFF }),
+                            http.ClientRequest.get(url).with_timeout(.{ connect_ms: 2000, ..OFF }),
+                            http.ClientRequest.get(url).with_timeout(.{ connect_ms: 2000, ..OFF }),
                         ]
                         let batch = fork { told(http.Client.execute_all(reqs, 2)) }
                         let second_tried = lb.closes(1)
@@ -47,12 +48,20 @@ test "a delayed batch lead caps its head start by the remaining connect time" {
 
 test "a stale retry in a batch gets a fresh connect limit while keeping the batch total" {
     provide { Machine, ClientWith(local()) } {
-        with_loopback([[.Take, .Echo, .Take, .Rest(250)], [.Take, .Echo, .Drain]]) { lb =>
+        with_loopback([[.Take, .Echo, .Take, .Rest(450)], [.Take, .Echo, .Drain]]) { lb =>
             let reqs = [
-                http.ClientRequest.get(lb.url("/0")).with_timeout(.{ connect_ms: 150, headers_ms: 5000, total_ms: 5000, ..OFF }),
-                http.ClientRequest.get(lb.url("/1")).with_timeout(.{ connect_ms: 150, headers_ms: 5000, total_ms: 5000, ..OFF }),
+                http.ClientRequest.get(lb.url("/0")).with_timeout(.{ connect_ms: 300, headers_ms: 5000, total_ms: 5000, ..OFF }),
+                http.ClientRequest.get(lb.url("/1")).with_timeout(.{ connect_ms: 300, headers_ms: 5000, total_ms: 5000, ..OFF }),
             ]
             assert told(http.Client.execute_all(reqs, 1)) == ["/0", "/1"]
+        }?
+        // Total stays anchored to the start of the batch even when the stale retry opens a fresh connection.
+        with_loopback([[.Take, .Echo, .Take, .Rest(350)], [.Take, .Rest(450), .Echo, .Drain]]) { lb =>
+            let reqs = [
+                http.ClientRequest.get(lb.url("/0")).with_timeout(.{ connect_ms: 1000, headers_ms: 5000, total_ms: 5000, ..OFF }),
+                http.ClientRequest.get(lb.url("/1")).with_timeout(.{ connect_ms: 1000, headers_ms: 5000, total_ms: 600, ..OFF }),
+            ]
+            assert told(http.Client.execute_all(reqs, 1)) == ["/0", "timeout ${http.TimeoutPhase.Total}"] && lb.connections() == 2
         }?
     }
 }
@@ -145,6 +154,91 @@ test "a stale retry pushed during batch_collect stays guarded before its first t
             assert batch_expire_fresh(mut b, reqs, mut out)
             assert b.live.len() == 0 && lb.connections() == 1
             assert out[1] is .Some(.Err(.Request { kind: .Timeout { phase: .Total }, .. }))
+        }?
+    }
+}
+
+test "a malformed HTTP/1.1 head in a batch does not poison the connection for the next request" {
+    provide { Machine, ClientWith(local()) } {
+        let cases: Vec<(str, str)> = [
+            ("CL and TE", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
+            ("204 with CL", "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n"),
+            ("bad header name", "HTTP/1.1 200 OK\r\nbad name: x\r\nContent-Length: 0\r\n\r\n"),
+            ("bad status line", "HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n"),
+        ]
+        for (name, bad) in cases {
+            // libcurl itself must not pool the connection in multi_done even before Blood calls transfer_poison.
+            with_loopback([[.Take, send(bad), .Drain]]) { lb =>
+                let req = http.ClientRequest.get(lb.url("/bad"))
+                let e = engine_open()?
+                defer engine_close(move e)
+                let f = flight_new(req, request_check(req, local())?, local(), .None, .None)?
+                defer flight_close(move f)
+                transfer_start(mut f.transfer, mut e)?
+                run_out(mut e, f.transfer)?
+                std.test.assert_eq("not kept $name", transfer_look(f.transfer).kept, 0)
+            }?
+            with_loopback([[.Take, send(bad), .Take, reply("poisoned"), .Drain], [.Take, reply("fresh"), .Drain]]) { lb =>
+                let got = told(http.Client.execute_all([http.ClientRequest.get(lb.url("/bad")), http.ClientRequest.get(lb.url("/next"))], 1))
+                std.test.assert_eq(name, (got, lb.connections()), (["malformed 0", "fresh"], 2))
+            }?
+            // Same when a second transfer is already pending inside libcurl's host connection limit in the same turn.
+            with_loopback([[.Take, send(bad), .Take, reply("poisoned"), .Drain], [.Take, reply("fresh"), .Drain]]) { lb =>
+                let b = batch_open(2)?
+                defer batch_close(move b)
+                engine_host_limit(mut b.engine, 1)?
+                let got = told(batch_run(mut b, local(), [http.ClientRequest.get(lb.url("/bad")), http.ClientRequest.get(lb.url("/next"))]))
+                std.test.assert_eq("pending $name", (got, lb.connections()), (["malformed 0", "fresh"], 2))
+            }?
+        }
+    }
+}
+
+test "a malformed interim HTTP/1.1 head forbids reusing the connection" {
+    provide { Machine, ClientWith(local()) } {
+        let answer = "HTTP/1.1 100 Continue\r\nA: b\r\n\rX\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+        with_loopback([[.Take, send(answer), .Drain]]) { lb =>
+            let req = http.ClientRequest.get(lb.url("/interim"))
+            let e = engine_open()?
+            defer engine_close(move e)
+            let f = flight_new(req, request_check(req, local())?, local(), .None, .None)?
+            defer flight_close(move f)
+            transfer_start(mut f.transfer, mut e)?
+            run_out(mut e, f.transfer)?
+            std.test.assert_eq("not kept after malformed interim", transfer_look(f.transfer).kept, 0)
+        }?
+        with_loopback([[.Take, send(answer), .Take, reply("poisoned"), .Drain], [.Take, reply("fresh"), .Drain]]) { lb =>
+            let got = told(http.Client.execute_all([http.ClientRequest.get(lb.url("/interim")), http.ClientRequest.get(lb.url("/next"))], 1))
+            std.test.assert_eq("interim batch", (got, lb.connections()), (["hi", "fresh"], 2))
+        }?
+    }
+}
+
+test "expiring a fresh batch lead clears its server head-start gate" {
+    provide { Machine } {
+        with_loopback([[.Take, .Echo]]) { lb =>
+            let b = batch_open(2)?
+            defer batch_close(move b)
+            b.servers = [Server {}]
+            let req = http.ClientRequest.get("https://127.0.0.1:${lb.port}/").with_timeout(.{ total_ms: 5000, ..OFF })
+            let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = [.None]
+            batch_start(mut b, 0, req, request_check(req, local())?, local(), false, .Some(0))?
+            assert b.servers[0].until_ns != 0
+            b.live[0].flight.limit = .Some(Limit { at_ns: 1, phase: .Total })
+            assert batch_expire_fresh(mut b, [req], mut out)
+            assert b.servers[0].until_ns == 0 && b.live.len() == 0 && lb.connections() == 0
+        }?
+    }
+}
+
+test "execute_all neither uses nor fills the idle pool" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, reply("one"), .Take, reply("three"), .Drain], [.Take, reply("two"), .Drain]]) { lb =>
+            assert http.Client.get(lb.url("/1"))?.body == b"one"
+            assert told(http.Client.execute_all([http.ClientRequest.get(lb.url("/2"))], 1)) == ["two"]
+            assert lb.closes(1)
+            assert http.Client.get(lb.url("/3"))?.body == b"three"
+            assert [t.conn for t in lb.requests()] == [0, 1, 0] && lb.connections() == 2
         }?
     }
 }

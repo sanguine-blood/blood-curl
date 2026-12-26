@@ -1,6 +1,7 @@
 /* While bytes keep coming, curl goes on with the refusal of a proxy or the frames of HTTP/2, and a TLS library with a handshake, without a look at the time. A server that sends faster than they read keeps the call for itself, and with it every other transfer of the engine. So one thread for the whole process looks at the calls that take long, and shuts down the connection that is to blame. Most of what TLS can be flooded with is counted in transfer.c instead. */
 #include "shim.h"
 
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -39,7 +40,7 @@ static uint64_t bytes_read(curl_socket_t fd) {
     uint64_t came = 0;
     int waiting = 0;
 #ifdef __APPLE__
-    struct tcp_connection_info info;
+    struct tcp_connection_info info = {0};
     socklen_t size = sizeof info;
     if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) == 0) came = info.tcpi_rxbytes;
 #else
@@ -70,12 +71,19 @@ static int64_t cpu_ns(pthread_t thread) {
 static bool carries(const bc_socket *s, const bc_transfer *t) { return s->up ? !strcmp(s->ends, t->ends) : s->opener == t; }
 
 /* Unlike a close, this can be done from another thread. curl finds the connection ended. */
-static void cut_off(bc_socket *s) {
+static void drain_shutdown(curl_socket_t fd) {
     static char rest[65536];
-    s->cut = true;
-    shutdown(s->fd, SHUT_RDWR);
+    shutdown(fd, SHUT_RDWR);
     /* On Linux curl would still get everything that has come before, which can be 6 MB. */
-    while (recv(s->fd, rest, sizeof rest, MSG_DONTWAIT) > 0) {}
+    size_t dirtied = 0;
+    for (ssize_t r; (r = recv(fd, rest, sizeof rest, MSG_DONTWAIT)) > 0 || (r < 0 && errno == EINTR);)
+        if (r > 0 && (size_t)r > dirtied) dirtied = (size_t)r;
+    bc_wipe(rest, dirtied);
+}
+
+static void cut_off(bc_socket *s) {
+    s->cut = true;
+    drain_shutdown(s->fd);
 }
 
 /* Cuts off what keeps `e` busy. Whether it is in a call at all. */
@@ -158,6 +166,10 @@ static void after_fork_in_child(void) {
 /* Before anybody can hold the lock. */
 __attribute__((constructor)) static void mind_forks(void) { pthread_atfork(before_fork, after_fork, after_fork_in_child); }
 
+void bc_fork_lock(void) { pthread_mutex_lock(&lock); }
+
+void bc_fork_unlock(void) { pthread_mutex_unlock(&lock); }
+
 bool bc_thread_start(pthread_t *out, void *(*run)(void *), void *user) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return false;
@@ -180,10 +192,11 @@ bool bc_watch_start(void) {
         if (slot) {
             pthread_condattr_t how;
             if (pthread_condattr_init(&how) == 0) {
+                int clock_rc = 0;
 #ifndef __APPLE__
-                pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
+                clock_rc = pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
 #endif
-                if (pthread_cond_init(&slot->cond, &how) == 0) {
+                if (clock_rc == 0 && pthread_cond_init(&slot->cond, &how) == 0) {
                     wake = slot;
                     running = bc_thread_start(&thread, watch, NULL);
                     if (!running) {
@@ -332,6 +345,15 @@ void bc_socket_cut(bc_engine *e, const bc_transfer *t) {
     pthread_mutex_lock(&lock);
     for (size_t i = 0; i < e->socket_count; i++)
         if (!e->sockets[i].cut && carries(&e->sockets[i], t)) cut_off(&e->sockets[i]);
+    pthread_mutex_unlock(&lock);
+}
+
+void bc_socket_drop(bc_engine *e, const bc_transfer *t) {
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < e->socket_count; i++) {
+        bc_socket *s = &e->sockets[i];
+        if (s->up && s->fd >= 0 && carries(s, t)) drain_shutdown(s->fd);
+    }
     pthread_mutex_unlock(&lock);
 }
 

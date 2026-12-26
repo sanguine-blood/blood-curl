@@ -3,7 +3,8 @@
      version                prints the number of the libcurl in use
      PORT memory N [all]    the N-th allocation fails, and with `all` every one after it
      PORT descriptors N     no descriptor from N up can be opened
-     PORT watches N [all]   the system refuses to watch a socket the N-th time, or from then on */
+     PORT watches N [all]   the system refuses to watch a socket the N-th time, or from then on
+     PORT cloexec N [all]   setting FD_CLOEXEC fails the N-th time, or from then on (platforms without SOCK_CLOEXEC) */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -223,7 +224,7 @@ static int descriptors(const bool inherited[256], int queue) {
         struct stat kind;
         struct sockaddr_storage name = {0};
         socklen_t size = sizeof name;
-        bool local = fd != queue && fstat(fd, &kind) == 0 && (S_ISFIFO(kind.st_mode) || (S_ISSOCK(kind.st_mode) && getsockname(fd, (struct sockaddr *)&name, &size) == 0 && name.ss_family != AF_INET));
+        bool local = fd != queue && fstat(fd, &kind) == 0 && (S_ISFIFO(kind.st_mode) || (S_ISSOCK(kind.st_mode) && getsockname(fd, (struct sockaddr *)&name, &size) == 0 && name.ss_family == AF_UNIX));
         if (!local && !(flags & FD_CLOEXEC)) broken("a descriptor that a child process gets", fd, -1);
     }
     return n;

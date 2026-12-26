@@ -11,14 +11,14 @@ priv fn check_repeats(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sy
                 let where = "$protocol${if batch { ", in a batch" } else { "" }}"
                 let (unsure, twice) = ("the server may have received the request }, seen 200 1", "200 ok, seen 200 2")
                 for way in ["leave politely", "leave silently", "leave hard"] {
-                    failures += verdict("a POST that the server took before it did '$way', $where", second(url, .Post, "$way $where POST", batch), unsure)
-                    failures += verdict("a PUT that the server took before it did '$way', $where", second(url, .Put, "$way $where PUT", batch), twice)
+                    failures += verdict_ends("a POST that the server took before it did '$way', $where", second(url, .Post, "$way $where POST", batch), unsure)
+                    failures += verdict_eq("a PUT that the server took before it did '$way', $where", second(url, .Put, "$way $where PUT", batch), twice)
                 }
                 if protocol == "HTTP/2" {
-                    failures += verdict("a POST that the server refused to look at, $where", second(url, .Post, "refuse $where", batch), twice)
-                    if tells_of_goodbyes() { failures += verdict("a POST that crossed with the server's goodbye, $where", second(url, .Post, "exclude $where", batch), twice) }
-                    failures += verdict("a POST that the server wants with HTTP/1.1, $where", second(url, .Post, "downgrade $where POST", batch), unsure)
-                    failures += verdict("a PUT that the server wants with HTTP/1.1, $where", second(url, .Put, "downgrade $where PUT", batch), twice)
+                    failures += verdict_eq("a POST that the server refused to look at, $where", second(url, .Post, "refuse $where", batch), twice)
+                    if tells_of_goodbyes() { failures += verdict_eq("a POST that crossed with the server's goodbye, $where", second(url, .Post, "exclude $where", batch), twice) }
+                    failures += verdict_ends("a POST that the server wants with HTTP/1.1, $where", second(url, .Post, "downgrade $where POST", batch), unsure)
+                    failures += verdict_eq("a PUT that the server wants with HTTP/1.1, $where", second(url, .Put, "downgrade $where PUT", batch), twice)
                 }
             }
         }
@@ -63,7 +63,7 @@ priv fn check_narrow(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys
                 for batch in [false, true] {
                     let where = "$way, $route${if batch { ", in a batch" } else { "" }}"
                     for (method, want) in [(http.Method.Post, "the server may have received the request }, seen 200 0"), (.Put, "200 ok, seen 200 1")] {
-                        failures += verdict("a ${http.method_name(method)} of which the server got a part before it left $where", next(order(url, "cut $way"), method, "$where $method\n$rest", batch), want)
+                        failures += verdict_ends("a ${http.method_name(method)} of which the server got a part before it left $where", next(order(url, "cut $way"), method, "$where $method\n$rest", batch), want)
                     }
                 }
             }
@@ -71,9 +71,16 @@ priv fn check_narrow(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys
     }
     provide { curl.ClientWith(s.config()) } {
         let url = s.url("http", "127.0.0.1", "plain")
-        failures += verdict("a POST of which the server got nothing before it left", next(order(url, "cut hard"), .Post, "nothing\n$rest", false), "200 ok, seen 200 1")
+        failures += verdict_eq("a POST of which the server got nothing before it left", next(order(url, "cut hard"), .Post, "nothing\n$rest", false), "200 ok, seen 200 1")
     }
     failures
+}
+
+/// Suffix-anchored verdict so `"seen 200 10"` cannot match `"seen 200 1"`.
+priv fn verdict_ends(what: str, got: str, want: str) -> u64 needs { std.sys.Stdio } {
+    let right = got.ends_with(want)
+    say(if right { "ok    $what" } else { "FAIL  $what: wanted suffix '$want' in '$got'" })
+    if right { 0 } else { 1 }
 }
 
 /// Whether this libcurl says so when a server's goodbye tells that it did not get to a request.

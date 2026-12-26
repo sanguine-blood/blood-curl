@@ -15,9 +15,9 @@ pub fn main() -> u8 {
             "lookup" => check_lookup(s)
             "old" => check_old(s)
             "late" => check_late(s)
-            "blunt" => check_ends(s)
+            "blunt" => check_ends(s, true)
             "secrets" => check_secrets(s)
-            _ => check_descriptors(s) + check_cases(s) + check_http2(s) + check_repeats(s) + check_ends(s) + check_tickets(s) + check_drops(s) + check_pipes(s)
+            _ => check_descriptors(s) + check_cases(s) + check_http2(s) + check_repeats(s) + check_ends(s, curl.version().contains("LibreSSL")) + check_tickets(s) + check_drops(s) + check_pipes(s)
         }
         if failures == 0 { 0 } else { 1 }
     }
@@ -27,6 +27,13 @@ pub fn main() -> u8 {
 priv fn verdict(what: str, got: str, want: str) -> u64 needs { std.sys.Stdio } {
     let right = got.contains(want)
     say(if right { "ok    $what" } else { "FAIL  $what: wanted '$want' in '$got'" })
+    if right { 0 } else { 1 }
+}
+
+/// Exact-match verdict so numbers like `17` cannot match `7`.
+priv fn verdict_eq(what: str, got: str, want: str) -> u64 needs { std.sys.Stdio } {
+    let right = got == want
+    say(if right { "ok    $what" } else { "FAIL  $what: wanted '$want', got '$got'" })
     if right { 0 } else { 1 }
 }
 
@@ -56,26 +63,28 @@ priv fn check_descriptors(s: Setup) -> u64 needs { curl.Native, std.sys.Fs, std.
         let over = std.sync.Mutex.new(false)
         defer std.sync.Mutex.into_inner(move over)
         let (got, peak) = scope {
-            let watcher = fork { most_descriptors(over) }
+            let watcher = fork { most_descriptors(over, before) }
             let got = http.Client.execute_all([order(s.at("any"), "later") for _ in 0..20], 20)
             over.with { mut o => o = true }
             (got, std.tasks.Task.join_ok(move watcher))
         }
         let answered = [answer(a) for a in got if a is .Ok(_)].len()
-        let failures = few_descriptors("a connection of a batch", answered, peak - before, 3)
+        // Allow up to 4 descriptors of fixed engine overhead (kqueue/epoll + curl wakeup socketpair) on top of 3 per batch connection.
+        let failures = few_descriptors("a connection of a batch", answered, peak.saturating_sub(before), 20 * 3 + 4)
         let open = Vec.new_linear<http.OpenedResponse>()
         for _ in 0..20 {
             if (try http.Client.open(http.ClientRequest.get(s.at("any")))) is .Ok(r) { open.push_linear(move r) }
         }
-        failures += few_descriptors("an open response", open.len(), descriptors() - before, 5)
+        let after = descriptors()
+        failures += few_descriptors("an open response", open.len(), after.saturating_sub(before), 20 * 5)
         open.drain_with { move r => http.OpenedResponse.close_quiet(move r) }
         failures
     }
 }
 
 /// The most descriptors that this process has open at a time until it is `over`.
-priv fn most_descriptors(over: std.sync.Mutex<bool>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
-    let peak: u64 = 0
+priv fn most_descriptors(over: std.sync.Mutex<bool>, start: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let peak = start
     while !over.with({ mut o => o }) {
         peak = std.num.max(peak, descriptors())
         std.tasks.sleep(std.time.millis(5)) ?? ()
@@ -83,10 +92,9 @@ priv fn most_descriptors(over: std.sync.Mutex<bool>) -> u64 needs { std.sys.Fs, 
     peak
 }
 
-/// Whether 20 of `what` took between them no more than `most` descriptors each.
-priv fn few_descriptors(what: str, n: u64, taken: u64, most: u64) -> u64 needs { std.sys.Stdio } {
-    let each = taken / 20
-    verdict("$what takes few descriptors", "$n with $each", if each >= 1 && each <= most { "20 with $each" } else { "20 with 1 to $most" })
+/// Whether 20 of `what` took between them at least 20 and at most `ceiling` descriptors.
+priv fn few_descriptors(what: str, n: u64, taken: u64, ceiling: u64) -> u64 needs { std.sys.Stdio } {
+    verdict_eq("$what takes few descriptors", if n == 20 && taken >= 20 && taken <= ceiling { "ok" } else { "$n with $taken (max $ceiling)" }, "ok")
 }
 
 priv fn check_cases(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
@@ -104,7 +112,12 @@ priv fn check_cases(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.
         failures += verdict("a batch does not wait for its first answer if the server has no HTTP/2", echoes(s.at("any"), .Post, ["gather 8 number $i" for i in 0u64..8]), "same")
         failures += verdict("nor for later ones if the server closes each connection", echoes(s.at("any"), .Post, ["gather 2 number $i" for i in 0u64..20], 2), "same")
         let _ = ask(http.ClientRequest.get(s.at("only-1.2")))
-        failures += verdict("a TLS connection is used again", ask(http.ClientRequest.get(s.at("only-1.2"))), "request 2")
+        failures += verdict("a TLS connection is used again", ask(http.ClientRequest.get(s.at("only-1.2"))), "request 2 ")
+    }
+    provide { curl.ClientWith(curl.Config { min_tls: .Tls13, ..s.config() }) } {
+        let req = http.ClientRequest.get(s.at("any"))
+        req.headers.set("Connection", "close") ?? ()
+        failures += verdict("min_tls 1.3 with Connection: close", ask(req), "200 TLSv1.3")
     }
     failures
 }
@@ -126,15 +139,17 @@ priv fn check_http2(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.
         // libcurl 7.88 forgets the head if it reads the end along with it, and has no request wait for a connection that is still being made.
         let odd_release = curl.version().starts_with("libcurl/7.88")
         failures += verdict("a stream that the server breaks off", ask(order(url, "break off")), if odd_release { "INTERNAL_ERROR" } else { "BodyRead" })
-        let _ = read_some(order(url, "break off"), 1, 100) ?? ""
-        failures += verdict("a connection with such a stream is not used again", ask(http.ClientRequest.get(url)), "request 1")
+        let broke = read_some(order(url, "break off"), 1, 100) ?? "err"
+        if !odd_release { failures += verdict_eq("reading before stream break succeeds", broke, "200") }
+        failures += verdict("a connection with such a stream is not used again", ask(http.ClientRequest.get(url)), "request 1 ")
         // The server answers none of them until it has them all on one connection.
         failures += verdict("a batch shares an HTTP/2 connection", echoes(url, .Post, ["gather 8 number $i" for i in 0u64..8]), "same")
         failures += verdict("a batch of more than an HTTP/2 connection carries at a time", echoes(url, .Post, ["number $i" for i in 0u64..300]), "same")
         let reports = [answer(a).split(" request ")[0].clone() for a in http.Client.execute_all([http.ClientRequest.get(url) for _ in 0..300], 0)]
         let used: Vec<str> = []
         for r in reports { if !used.contains(r) { used.push(r.clone()) } }
-        failures += verdict("such a batch opens few connections", if used.len() < 10 || odd_release { "few" } else { "$used" }, "few")
+        let all_h2 = reports.all { r => r.starts_with("200 TLSv1.3 h2 connection ") }
+        failures += verdict_eq("such a batch opens few connections", if all_h2 && (used.len() < 10 || odd_release) { "few" } else { "$used" }, "few")
         failures += verdict("a request with `Connection: close` has an HTTP/2 connection to itself", apart(url), "apart")
         // The third is sent when the first has failed, and the second gets no answer until the third is there on the same connection.
         for (what, first, want) in [
