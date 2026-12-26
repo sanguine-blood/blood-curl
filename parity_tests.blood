@@ -26,7 +26,6 @@ priv fn differences() -> Vec<Difference> fails { http.InvalidHeader } {
         Difference { why: "it closes each connection after one request and we keep ours, and each gives its own name", case: get("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"), theirs: "> Connection: close | > User-Agent: blood", ours: "> User-Agent: $USER_AGENT" },
         Difference { why: "it dials IPv4 addresses only", case: Case { ipv6: true, ..get("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi") }, theirs: "< connect", ours: "> GET / HTTP/1.1 | > Accept: */* | > Host: HOST | < 200 | < Content-Length: 2 | < hi" },
         Difference { why: "a header value may hold bytes that are not UTF-8", case: Case { req: raw, server: [[.Take, reply("hi")]] }, theirs: "< RequestError.InvalidHeader { err: InvalidHeader.BadValueByte { name: X, at: 4, byte: 0 } }", ours: "> GET / HTTP/1.1 | > Accept: */* | > Host: HOST | > X: caf\\xe9 | < 200 | < Content-Length: 2 | < hi" },
-        Difference { why: "a folded line is unfolded", case: get("HTTP/1.1 200 OK\r\nX: 1\r\n 2\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < X: 1 2 | < Content-Length: 2 | < hi" },
         Difference { why: "libcurl takes a bare line feed for the end of a line", case: get("HTTP/1.1 200 OK\nX: 1\nContent-Length: 2\n\nhi"), theirs: "< malformed 0", ours: "< 200 | < X: 1 | < Content-Length: 2 | < hi" },
         Difference { why: "a status without a reason may lack the space in between too", case: get("HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < Content-Length: 2 | < hi" },
         Difference { why: "nobody gets to see the reason, so nobody checks it", case: get("HTTP/1.1 200 O\u{1}K\r\nContent-Length: 2\r\n\r\nhi"), theirs: "< malformed 0", ours: "< 200 | < Content-Length: 2 | < hi" },
@@ -111,6 +110,7 @@ priv fn answers_alike() -> Vec<Vec<u8>> {
         // Status lines.
         "HTTP/1.1 200 \r\n$hi", "HTTP/1.1 200 a\tb caf\u{e9}\r\n$hi", "HTTP/1.1 599 Odd\r\n$hi", "HTTP/1.1 600 Odd\r\n$hi", "HTTP/1.1 999 Odd\r\n$hi", "HTTP/1.1 099 Odd\r\n$hi", "HTTP/1.1 20 Odd\r\n$hi", "HTTP/1.1 2000 Odd\r\n$hi", "HTTP/1.1 200\tOK\r\n$hi", "HTTP/1.1  200 OK\r\n$hi", "HTTP/1.1\t200 OK\r\n$hi", "HTTP/1.2 200 OK\r\n$hi", "HTTP/2 200 OK\r\n$hi", "HTTP/2.0 200 OK\r\n$hi", "http/1.1 200 OK\r\n$hi", "ICY 200 OK\r\n$hi", "\r\n$ok$hi", "nonsense\r\n\r\n",
         // Header lines.
+        "${ok}X: 1\r\n 2\r\n$hi",
         "${ok}X:\r\nx: 2\r\nX:  a \t b \r\nY: 1\r\nX: 2\r\n$hi", "${ok}a!#$$%&'*+-.^_`|~0: 1\r\n$hi", "${ok}X: caf\u{e9}\r\n$hi", "${ok}X : 1\r\n$hi", "${ok}X y: 1\r\n$hi", "${ok}no colon\r\n$hi", "${ok}: no name\r\n$hi", "${ok}X: a\0b\r\n$hi", "${ok}X: a\rb\r\n$hi", "${ok}X: a\u{1}b\r\n$hi", "${ok}X: a\u{7f}b\r\n$hi",
         // What libcurl could act on by itself.
         "HTTP/1.1 302 Found\r\nLocation: /b\r\n$hi", "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n$hi", "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n$hi", "HTTP/1.1 417 Expectation Failed\r\n$hi", "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/9\r\n$hi",
