@@ -1,0 +1,72 @@
+/// One GET for each kind of server that a client can meet.
+namespace tls_check
+
+/// What the script prepared: a directory with certificates, and a port for each server.
+struct Setup { dir: str, ports: Vec<(str, str)> }
+
+fn Setup.has(s: Setup, server: str) -> bool { s.ports.any { p => p.0 == server } }
+
+fn Setup.url(s: Setup, scheme: str, host: str, server: str) -> str {
+    for (name, port) in s.ports {
+        if name == server { return "$scheme://$host:$port/" }
+    }
+    "no server called $server"
+}
+
+fn Setup.at(s: Setup, server: str) -> str { s.url("https", "127.0.0.1", server) }
+
+/// By a name that only the proxies here know. The local names are never looked for behind a proxy.
+fn Setup.behind_proxy(s: Setup, server: str) -> str { s.url("https", "good.test", server) }
+
+/// Trusts the authority that signed most of the certificates.
+fn Setup.config(s: Setup) -> curl.Config { curl.Config { allow_http: true, allow_private_ips: true, ca_file: .Some("${s.dir}/trusted.pem") } }
+
+fn Setup.identity(s: Setup, cert: str, key: str) -> curl.Config {
+    curl.Config { identity: .Some(curl.Identity { cert_file: "${s.dir}/$cert.pem", key_file: "${s.dir}/$key.key" }), ..s.config() }
+}
+
+fn Setup.proxy(s: Setup, scheme: str, server: str) -> curl.Config { curl.Config { proxy: curl.Proxy.url(s.url(scheme, "127.0.0.1", server)), ..s.config() } }
+
+/// `want` are words that the answer or the error has to contain.
+priv struct Case { what: str, url: str, config: curl.Config, want: str }
+
+priv fn cases(s: Setup) -> Vec<Case> {
+    let all = [
+        Case { what: "TLS 1.2", url: s.at("only-1.2"), config: s.config(), want: "200 TLSv1.2 http/1.1" },
+        Case { what: "TLS 1.3", url: s.at("only-1.3"), config: s.config(), want: "200 TLSv1.3 http/1.1" },
+        Case { what: "min_tls 1.3 with a server that has both", url: s.at("any"), config: curl.Config { min_tls: .Tls13, ..s.config() }, want: "200 TLSv1.3" },
+        Case { what: "min_tls 1.3 refuses 1.2", url: s.at("only-1.2"), config: curl.Config { min_tls: .Tls13, ..s.config() }, want: "TlsErrorKind.Handshake" },
+        Case { what: "an expired certificate", url: s.at("expired"), config: s.config(), want: "TlsErrorKind.Expired" },
+        Case { what: "a certificate from the future", url: s.at("not-yet"), config: s.config(), want: "TlsErrorKind.Expired" },
+        Case { what: "a certificate for another host, by address", url: s.at("elsewhere"), config: s.config(), want: "TlsErrorKind.HostnameMismatch" },
+        Case { what: "a certificate for another host, by name", url: s.url("https", "localhost", "elsewhere"), config: s.config(), want: "TlsErrorKind.HostnameMismatch" },
+        Case { what: "a self-signed certificate", url: s.at("self-signed"), config: s.config(), want: "TlsErrorKind.UnknownCa" },
+        Case { what: "a certificate from an unknown authority", url: s.at("stranger"), config: s.config(), want: "TlsErrorKind.UnknownCa" },
+        Case { what: "why a certificate is refused", url: s.at("stranger"), config: s.config(), want: "unable to get local issuer certificate" },
+        Case { what: "an authority that only ca_file would make known", url: s.at("any"), config: curl.Config { ca_file: .None, ..s.config() }, want: "TlsErrorKind.UnknownCa" },
+        Case { what: "mutual TLS 1.2", url: s.at("mutual-1.2"), config: s.identity("good", "good"), want: "200 TLSv1.2 http/1.1 connection" },
+        Case { what: "mutual TLS 1.2 identity", url: s.at("mutual-1.2"), config: s.identity("good", "good"), want: "from good" },
+        Case { what: "mutual TLS 1.3", url: s.at("mutual-1.3"), config: s.identity("good", "good"), want: "200 TLSv1.3 http/1.1 connection" },
+        Case { what: "mutual TLS 1.3 identity", url: s.at("mutual-1.3"), config: s.identity("good", "good"), want: "from good" },
+        Case { what: "mutual TLS 1.2 without a certificate", url: s.at("mutual-1.2"), config: s.config(), want: "TlsErrorKind.Handshake" },
+        Case { what: "mutual TLS 1.3 without a certificate", url: s.at("mutual-1.3"), config: s.config(), want: "TlsErrorKind.BadCert" },
+        Case { what: "mutual TLS 1.2 with a stranger's certificate", url: s.at("mutual-1.2"), config: s.identity("stranger", "stranger"), want: "TlsErrorKind.UnknownCa" },
+        Case { what: "mutual TLS 1.3 with a stranger's certificate", url: s.at("mutual-1.3"), config: s.identity("stranger", "stranger"), want: "TlsErrorKind.UnknownCa" },
+        Case { what: "mutual TLS 1.2 with an expired client certificate", url: s.at("mutual-1.2"), config: s.identity("expired", "expired"), want: "TlsErrorKind.Expired" },
+        Case { what: "mutual TLS 1.3 with an expired client certificate", url: s.at("mutual-1.3"), config: s.identity("expired", "expired"), want: "TlsErrorKind.Expired" },
+        Case { what: "a key that needs a password", url: s.at("mutual-1.3"), config: s.identity("good", "locked"), want: "TlsErrorKind.BadCert" },
+        Case { what: "a key that belongs to another certificate", url: s.at("mutual-1.3"), config: s.identity("good", "stranger"), want: "TlsErrorKind.BadCert" },
+        Case { what: "through a proxy", url: s.behind_proxy("any"), config: s.proxy("http", "proxy"), want: "200 TLSv1.3 http/1.1" },
+        Case { what: "through a TLS proxy", url: s.behind_proxy("any"), config: s.proxy("https", "tls-proxy"), want: "200 TLSv1.3 http/1.1" },
+        Case { what: "HTTP by way of a TLS proxy", url: s.url("http", "good.test", "any"), config: s.proxy("https", "any"), want: "200 TLSv1.3" },
+        Case { what: "HTTP by way of a TLS proxy target", url: s.url("http", "good.test", "any"), config: s.proxy("https", "any"), want: "for ${s.url("http", "good.test", "any")}" },
+        Case { what: "a TLS proxy with a certificate for another host", url: s.behind_proxy("any"), config: s.proxy("https", "tls-proxy-elsewhere"), want: "TlsErrorKind.HostnameMismatch" },
+        Case { what: "a TLS proxy with a certificate from an unknown authority", url: s.behind_proxy("any"), config: s.proxy("https", "tls-proxy-stranger"), want: "TlsErrorKind.UnknownCa" },
+        Case { what: "a server behind a TLS proxy with a certificate for another host", url: s.behind_proxy("elsewhere"), config: s.proxy("https", "tls-proxy"), want: "TlsErrorKind.HostnameMismatch" },
+        Case { what: "min_tls 1.3 with a TLS proxy that has both", url: s.behind_proxy("any"), config: curl.Config { min_tls: .Tls13, ..s.proxy("https", "tls-proxy") }, want: "200 TLSv1.3" },
+        Case { what: "min_tls 1.3 refuses a TLS proxy with 1.2", url: s.behind_proxy("any"), config: curl.Config { min_tls: .Tls13, ..s.proxy("https", "tls-proxy-1.2") }, want: "TlsErrorKind.Handshake" },
+        Case { what: "a TLS proxy does not see our certificate", url: s.behind_proxy("mutual-1.3"), config: curl.Config { proxy: curl.Proxy.url(s.at("tls-proxy")), ..s.identity("good", "good") }, want: "from good" },
+    ]
+    if s.has("only-1.1") { all.push(Case { what: "TLS 1.1 is refused", url: s.at("only-1.1"), config: s.config(), want: "TlsErrorKind.Handshake" }) }
+    all
+}

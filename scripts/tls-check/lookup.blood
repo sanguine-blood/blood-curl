@@ -1,0 +1,72 @@
+/// Requests that are given up while their name is still being looked up. A lookup cannot be stopped, but nobody should have to wait for it.
+namespace tls_check
+
+/// Runs with `lookup.c` loaded, which makes the lookup of `hangs.test` take two seconds.
+priv fn check_lookup(s: Setup) -> u64 needs { curl.Native, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    let old = if std.sys.Env.var("NO_QUICK_EXIT") is .Some { ", as with libcurl before 7.87" } else { "" }
+    let req = order(s.url("http", "hangs.test", "raw"), "given up")
+    let patient = [req.clone().with_timeout(http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: 0 })]
+    let hasty = [req.with_timeout(http.ClientTimeout { connect_ms: 50 })]
+    let others = [order(s.at("any"), "later") for _ in 0..22]
+    others[0] = hasty[0].clone()
+    let failures: u64 = 0
+    provide { curl.ClientWith(s.config()) } {
+        let _ = ask(order(s.at("any"), "count"))
+        let before = descriptors()
+        failures += verdict("a request that is cancelled does not wait for a name lookup$old", given_up(patient, false, 100, 100), "in time: RequestError.Cancelled")
+        failures += verdict("a batch that is cancelled does not wait for a name lookup$old", given_up(patient, true, 100, 100), "in time: RequestError.Cancelled")
+        failures += verdict("a request that runs out of time does not wait for a name lookup$old", given_up(hasty, false, 50, 1000), "in time: RequestError.Timeout { phase: TimeoutPhase.Connect }")
+        // By then libcurl's own limit for connecting has passed as well.
+        failures += verdict("a batch does not wait for the lookup of a request that ran out of time$old", given_up(others, true, 1300, 1300), "in time: RequestError.Cancelled")
+        // This one lasts longer than the lookup.
+        let got = [answer(a) for a in http.Client.execute_all(others, 1)]
+        failures += verdict("a batch goes on after a request that ran out of time during a name lookup$old", if got[1..22].all({ a => a == "200 later" }) { got[0].clone() } else { "$got" }, "TimeoutPhase.Connect")
+        let left = descriptors()
+        for _ in 0..50 {
+            if left == before { break }
+            std.tasks.sleep(std.time.millis(100)) ?? ()
+            left = descriptors()
+        }
+        failures += verdict_eq("nothing is left of them when the lookups are over$old", if before == std.u64.MAX || left == std.u64.MAX { "unreadable /dev/fd" } else { "$left descriptors" }, "$before descriptors")
+        failures += verdict_eq("none of them went out after all$old", ask(order(s.at("any"), "count given up")), "200 0")
+    }
+    failures
+}
+
+/// How the last of `reqs` ends if their scope is cancelled after `ms`, and whether that is within 150 ms of when it is `due`. A run that takes longer is repeated, up to ten times and after longer and longer pauses, because a busy machine can delay anything, and for seconds. Any other run decides.
+priv fn given_up(reqs: [http.ClientRequest], batch: bool, due: u64, ms: u64) -> str needs { http.Client, std.tasks.Tasks } {
+    let got = ""
+    for i in 0i64..10 {
+        std.tasks.sleep(std.time.millis(300 * i)) ?? ()
+        let (how, took) = cancelled(reqs, batch, ms)
+        if took < due + 150 { return "in time: $how" }
+        got = "after $took ms: $how"
+    }
+    got
+}
+
+/// How the last of `reqs` ends if their scope is cancelled after `ms`, and how many milliseconds that takes from the start.
+priv fn cancelled(reqs: [http.ClientRequest], batch: bool, ms: u64) -> (str, u64) needs { http.Client, std.tasks.Tasks } {
+    let from = std.sync.wait_clock_ns()
+    scope {
+        let tok = std.tasks.scope_token()
+        let stopper = fork { cancel_after(tok, ms) }
+        let how = if batch { answer(http.Client.execute_all(reqs, 1)[reqs.len() - 1]) } else { answer(try http.Client.execute(reqs[0].clone())) }
+        let took = (std.sync.wait_clock_ns() - from) / 1_000_000
+        std.tasks.Task.join_ok(move stopper)
+        (how, took)
+    }
+}
+
+priv fn cancel_after(tok: std.tasks.CancelToken, ms: u64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms.to_i64())) ?? ()
+    tok.cancel()
+}
+
+/// How many descriptors this process has open, or `u64.MAX` if `/dev/fd` could not be listed.
+priv fn descriptors() -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.list("/dev/fd") {
+        .Ok(list) => list.len()
+        .Err(_) => std.u64.MAX
+    }
+}

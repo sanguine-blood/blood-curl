@@ -1,0 +1,39 @@
+/// IP addresses as numbers.
+namespace curl
+
+/// A block of addresses, or a single one when `bits` is 128. IPv4 addresses are in their IPv4-mapped form, so that one comparison serves both kinds.
+@derive(Copy)
+priv struct Block { hi: u64, lo: u64, bits: u64 }
+
+/// Reads an address, with or without brackets, or a block such as `10.0.0.0/8`.
+priv fn block_parse(s: str) -> Option<Block> {
+    let slash = s.find("/") ?? s.len()
+    let (hi, lo, width) = match http.parse_ip(unbracket(s[0..slash])) {
+        .Some(.V4 { addr }) => (0u64, 0xffff_0000_0000 | addr.to_u64(), 32u64)
+        .Some(.V6 { hi, lo }) => (hi, lo, 128u64)
+        .None => return .None
+    }
+    let prefix = if slash == s.len() { width } else { std.num.parse_u64(s[slash + 1..s.len()]) ?? return .None }
+    if prefix > width { .None } else { .Some(Block { hi, lo, bits: 128 - width + prefix }) }
+}
+
+/// Whether `ip` lies in `b`.
+priv fn block_has(b: Block, ip: Block) -> bool {
+    if b.bits == 0 { return true }
+    if b.bits <= 64 { return (b.hi ^ ip.hi) >> (64 - b.bits).to_u32() == 0 }
+    b.hi == ip.hi && (b.lo ^ ip.lo) >> (128 - b.bits).to_u32() == 0
+}
+
+/// `host` without the brackets that an IPv6 address has in a URL.
+priv fn unbracket(host: str) -> view str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1] } else { host }
+}
+
+/// What IANA's registry of special addresses calls not globally reachable and `http.is_private` does not know: a prefix that stands for no address, one for documentation and one for the identifiers of routers.
+priv const UNREACHABLE: [Block; 3] = [Block { hi: 0x0100_0000_0000_0001, lo: 0, bits: 64 }, Block { hi: 0x3fff_0000_0000_0000, lo: 0, bits: 20 }, Block { hi: 0x5f00_0000_0000_0000, lo: 0, bits: 16 }]
+
+/// Whether `host` is an address that is not public, by the same table as in `c/dial.c`.
+priv fn is_private(host: str) -> bool { http.is_private(host) || block_parse(host) is .Some(ip) && UNREACHABLE[0..3].any({ b => block_has(b, ip) }) }
+
+/// The refusal for `host`, which leads to `address`. These are the words of `http.ClientFetch`.
+priv fn private_refusal(address: str, host: str) -> Failure { .Request(.Connect { detail: "private address $address for $host is not allowed" }) }

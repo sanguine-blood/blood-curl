@@ -1,0 +1,14 @@
+/// Prints the page at a URL.
+namespace fetch
+
+pub fn main() fails { http.ClientError, std.sys.IoError } {
+    provide { curl.Host } {
+        print_page(std.os.args().get(0) ?? "https://example.com/")?
+    }
+}
+
+/// Works with any `http.Client`.
+fn print_page(url: str) needs { http.Client, std.sys.Stdio } fails { http.ClientError, std.sys.IoError } {
+    let page = http.Client.get(url)?.filter_status_ok()?
+    std.sys.Stdio.write_out(page.text()?)?
+}

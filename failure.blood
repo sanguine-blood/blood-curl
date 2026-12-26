@@ -1,0 +1,172 @@
+/// From libcurl's outcomes to the errors that callers of `http.Client` match on.
+namespace curl
+
+/// What went wrong with a request, before its method and URL are attached.
+priv enum Failure {
+    Request { kind: http.RequestError }
+    /// The server's answer was not HTTP.
+    Malformed { detail: str }
+    /// An error with everything attached already.
+    Whole { error: http.ClientError }
+    /// A connection that was used before failed without an answer. The request can be sent again on a new one.
+    Stale { detail: str }
+}
+
+/// Ties `f` to the request it belongs to, and to the status and headers of the answer, if its head was in order.
+priv fn failure_error(move f: Failure, method: http.Method, url: str, status: u16 = 0, headers: http.ClientHeaders = http.ClientHeaders.new()) -> http.ClientError {
+    match move f {
+        .Request { kind } => .Request { method, url: url.clone(), kind }
+        // It can hold a response's headers. A copy would leave these behind unwiped.
+        .Whole { error } => move error
+        .Stale { detail } => .Request { method, url: url.clone(), kind: .Transport { detail } }
+        .Malformed { detail } => .Response { method, url: url.clone(), status, headers: headers.clone(), body: [], kind: .Malformed { detail } }
+    }
+}
+
+/// `BC_FAULT_*` in `c/shim.h`.
+priv const FAULT_MEMORY: u8 = 1
+priv const FAULT_HEAD_SIZE: u8 = 2
+priv const FAULT_FLOOD: u8 = 3
+priv const FAULT_CODING: u8 = 4
+
+/// The longest text from outside that an error repeats, in bytes.
+priv const OUTSIDE_MAX: u64 = 300
+
+/// The first and last of each range of characters that move a terminal's cursor, fake a line in a log, reorder what is next to them, or do not show, although a program that reads the text gets them.
+priv const MISLEADING: [(u32, u32); 18] = [
+    (0, 0x1f), (0x7f, 0x9f), (0xad, 0xad), (0x34f, 0x34f), (0x61c, 0x61c), (0x115f, 0x1160), (0x17b4, 0x17b5), (0x180b, 0x180f), (0x200b, 0x200f),
+    (0x2028, 0x202e), (0x2060, 0x206f), (0x3164, 0x3164), (0xfe00, 0xfe0f), (0xfeff, 0xfeff), (0xffa0, 0xffa0), (0xfff0, 0xfffb), (0x1d173, 0x1d17a), (0xe0000, 0xe0fff),
+]
+
+/// `text` as an error can repeat it, when a server may have had a say in it. It is cut to a sensible length and has nothing [[MISLEADING]].
+priv fn outside(text: view str) -> str {
+    let cut = text.floor_char_boundary(OUTSIDE_MAX)
+    // Never grows, since it can hold a proxy's password until [[failure_of]] has looked at it.
+    let out = std.text.with_capacity(cut + 4)
+    let prefix = text[0..cut]
+    defer std.text.zeroize(mut prefix)
+    for c in prefix.chars() {
+        if !MISLEADING[0..18].any({ r => c >= r.0 && c <= r.1 }) { out.push_char(c) }
+    }
+    if cut < text.len() { out.push(" ...") }
+    out
+}
+
+/// What to say about a transfer that ended as `p`, with `message` from [[transfer_message]].
+priv fn failure_detail(p: Progress, message: str) -> str {
+    if p.fault == FAULT_MEMORY {
+        "out of memory"
+    } else if p.fault == FAULT_HEAD_SIZE {
+        "the response has more than $HEAD_MAX bytes of header lines"
+    } else if p.fault == FAULT_CODING {
+        "the response has a transfer coding other than chunked"
+    } else if p.fault == FAULT_FLOOD {
+        "the connection was closed, since the server or a proxy kept sending bytes that are no part of an answer"
+    } else if message.contains("header field was received") {
+        // nghttp2 quotes the header, which can be a cookie.
+        "the response has an invalid header (libcurl error ${p.code})"
+    } else if p.code == 0 && p.head != 0 {
+        "the connection closed without a word from the other side of TLS, so the end of the body can be missing"
+    } else if p.code == 0 {
+        // libcurl is content when a connection closes in the middle of a head.
+        "the connection closed before the response head was complete"
+    } else {
+        "$message (libcurl error ${p.code})"
+    }
+}
+
+/// Why a transfer to `u` failed that ended as `p`, with `message` from [[transfer_message]].
+priv fn failure_of(p: Progress, message: str, u: http.Url) -> Failure {
+    // CURLE_COULDNT_RESOLVE_PROXY. This message and the ones that begin with the words below can quote a proxy's password.
+    if p.code == 5 { return .Request(.Connect { detail: if message.starts_with("Unsupported proxy") { "libcurl cannot read the proxy setting" } else { "libcurl cannot find the proxy's address" } }) }
+    if message.starts_with("Unsupported proxy") { return .Request(.Connect { detail: "this libcurl does not support that kind of proxy (libcurl error ${p.code})" }) }
+    let detail = failure_detail(p, message)
+    let bad_header = message.contains("header field was received")
+    if p.head != 0 {
+        // Malformed trailers (CURLE_BAD_FUNCTION_ARGUMENT, oversized single lines, nghttp2 header errors) and broken chunks. Everything else is a body that ended too soon.
+        let garbled = p.fault == FAULT_HEAD_SIZE || p.code is 8 | 43 | 61 | 100 || (p.code == 27 && p.fault != FAULT_MEMORY) || p.code == 56 && message.contains("chunk") || bad_header
+        return if garbled { .Malformed { detail } } else { .Request(.BodyRead { detail }) }
+    }
+    if p.fault is FAULT_HEAD_SIZE | FAULT_CODING || bad_header { return .Malformed { detail } }
+    // CURLE_GOT_NOTHING, CURLE_SEND_ERROR, CURLE_RECV_ERROR, and for a connection with HTTP/2 that closes, CURLE_HTTP2 or in libcurl 7 CURLE_PARTIAL_FILE, CURLE_HTTP2_STREAM and even CURLE_OK. The two before the last are also what a request gets that the server breaks off by itself.
+    let lost = p.code is 0 | 16 | 52 | 55 | 56 || p.code is 18 | 92 && message.contains("end of the underlying stream")
+    // A server that has flooded us once would do it again, and one that already sent an interim 1xx head has already received the request.
+    if lost && p.reused != 0 && p.head_len == 0 && p.answered == 0 && p.fault != FAULT_FLOOD { return .Stale { detail } }
+    if tls_failed(p.code, p.sent, message) { return .Request(.Tls { kind: tls_kind(p.code, p.verify, message), detail }) }
+    match p.code {
+        // CURLE_UNSUPPORTED_PROTOCOL: a scheme this libcurl was built without or, after sending, a reply without a status line.
+        1 => if p.sent != 0 { .Malformed { detail } } else { .Request(.Tls { kind: .Disabled, detail }) }
+        // CURLE_COULDNT_RESOLVE_HOST
+        6 => .Request(.Dns { host: u.host.clone(), detail })
+        // CURLE_COULDNT_CONNECT, CURLE_OPERATION_TIMEDOUT, CURLE_PROXY
+        7 | 28 | 97 => .Request(.Connect { detail })
+        // CURLE_SEND_ERROR, CURLE_RECV_ERROR: a proxy that hangs up on us or will not connect us to the server.
+        55 | 56 if p.sent == 0 => .Request(.Connect { detail })
+        // CURLE_WEIRD_SERVER_REPLY, CURLE_BAD_FUNCTION_ARGUMENT (after sending, e.g. broken response header), CURLE_BAD_CONTENT_ENCODING, CURLE_TOO_LARGE
+        8 | 43 | 61 | 100 => .Malformed { detail }
+        // CURLE_OUT_OF_MEMORY, which is also what libcurl 7.80 calls a header line of more than 100 KiB.
+        27 if p.sent != 0 && p.fault != FAULT_MEMORY => .Malformed { detail }
+        _ => .Request(.Transport { detail })
+    }
+}
+
+/// Whether TLS is to blame.
+priv fn tls_failed(code: i32, sent: u8, message: str) -> bool {
+    match code {
+        // Every CURLcode that names SSL, CURLE_NOT_BUILT_IN (after unsupported proxy errors are handled above), and CURLE_BAD_FUNCTION_ARGUMENT before sending (which newer releases give for a private key they cannot use).
+        4 | 35 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => true
+        43 if sent == 0 => true
+        // CURLE_SEND_ERROR, CURLE_RECV_ERROR. A TLS 1.3 server that turns our certificate down says so only after we have sent the request.
+        55 | 56 => message.contains("SSL routines") && !message.contains("unexpected eof")
+        _ => false
+    }
+}
+
+/// The first of these that a message contains, in lower case, decides. OpenSSL and LibreSSL word most of them alike, but LibreSSL has only `reason(1000 + n)` for the later alerts.
+priv const TLS_WORDS: [(str, http.TlsErrorKind); 20] = [
+    ("subject name", .HostnameMismatch),
+    ("unrecognized name", .HostnameMismatch),
+    ("expired", .Expired),
+    // libcurl's words for the server finding our own certificate expired.
+    ("certificate verification failed", .Expired),
+    ("unknown ca", .UnknownCa),
+    ("alert bad certificate", .BadCert),
+    ("alert certificate", .BadCert),
+    ("alert unsupported certificate", .BadCert),
+    ("reason(1116)", .BadCert),
+    ("handshake failure", .Handshake),
+    ("protocol version", .Handshake),
+    ("insufficient security", .Handshake),
+    ("no application protocol", .Handshake),
+    ("reason(1120)", .Handshake),
+    ("ssl_error_syscall", .Closed),
+    ("ssl_error_zero_return", .Closed),
+    ("error:00000000", .Closed),
+    ("unexpected eof", .Closed),
+    ("reset by peer", .Closed),
+    ("broken pipe", .Closed),
+]
+
+priv fn tls_kind(code: i32, verify: i64, message: str) -> http.TlsErrorKind {
+    // `X509_V_ERR_*` from OpenSSL. 0 is a certificate without fault and 1 one that was never looked at.
+    match verify {
+        0 | 1 => ()
+        9 | 10 => return .Expired
+        62 | 64 => return .HostnameMismatch
+        2 | 18 | 19 | 20 | 21 | 27 => return .UnknownCa
+        _ => return .BadCert
+    }
+    match code {
+        // CURLE_SSL_CACERT_BADFILE
+        77 => return .UnknownCa
+        // CURLE_BAD_FUNCTION_ARGUMENT, CURLE_SSL_CERTPROBLEM
+        43 | 58 => return .BadCert
+        _ => ()
+    }
+    let text = std.text.lower(message)
+    for (words, kind) in TLS_WORDS {
+        if text.contains(words) { return kind }
+    }
+    // CURLE_PEER_FAILED_VERIFICATION
+    if code == 60 { .BadCert } else { .Protocol }
+}

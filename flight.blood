@@ -1,0 +1,131 @@
+namespace curl
+
+/// One request under way on some engine, from its first byte out to the last byte in. Nothing here waits.
+priv linear struct Flight {
+    transfer: Transfer
+    method: http.Method
+    /// The URL as the caller wrote it, for errors.
+    url: str
+    target: http.Url
+    /// Whether the connection is still being made.
+    connecting: bool
+    /// The status in the head, or 0 before that has come.
+    status: u16
+    /// Whether the head has come and said that there is no body.
+    bodyless: bool
+    /// Whether it has said nothing of where the body ends. That is the end of the connection then, unless HTTP/2 has its own way.
+    open_ended: bool
+    headers_ms: u64
+    idle_ms: u64
+    /// When the phase that the request is in runs out.
+    limit: Option<Limit>
+    /// When the whole request runs out.
+    total: Option<Limit>
+}
+
+/// Prepares `req`, which passed [[request_check]] with the URL `target`, for [[transfer_start]]. It has until `connect` to get a connection.
+priv fn flight_new(req: http.ClientRequest, target: http.Url, config: Config, connect: Option<Limit>, total: Option<Limit>) -> Flight needs { Native } fails { Failure } {
+    let limit = limit_first(connect, total)
+    Flight {
+        transfer: request_transfer(req, target, config, limit)?,
+        method: req.method,
+        url: req.url.clone(),
+        target: target.clone(),
+        connecting: true,
+        status: 0,
+        bodyless: false,
+        open_ended: false,
+        headers_ms: req.timeout.headers_ms,
+        idle_ms: req.timeout.idle_ms,
+        limit,
+        total,
+    }
+}
+
+priv fn flight_close(move f: Flight) needs { Native } {
+    let Flight { transfer, .. } = move f
+    transfer_close(move transfer)
+}
+
+/// The final head, once it is here. `f.limit` moves on with the request.
+priv fn flight_head(mut f: Flight, config: Config) -> Option<Head> needs { Native } fails { Failure } {
+    let p = transfer_look(f.transfer)
+    if f.connecting && p.sent != 0 {
+        f.connecting = false
+        f.limit = limit_first(limit_in(f.headers_ms, .Header), f.total)
+    }
+    if p.head != 0 {
+        let raw = transfer_head(mut f.transfer, p.head_len)
+        defer std.crypto.Wipe.wipe_in_place(mut raw)
+        let head = match try head_parse(raw, f.method, p.shares != 0) {
+            .Ok(head) => move head
+            .Err(err) => {
+                // Prevent a cached HTTP/1.1 keep-alive connection with ambiguous framing from being reused in a batch.
+                transfer_poison(mut f.transfer)
+                fail err
+            }
+        }
+        f.status = head.status
+        f.bodyless = head.bodyless
+        f.open_ended = head.open_ended
+        flight_idle(mut f)
+        return .Some(move head)
+    }
+    if p.done != 0 {
+        flight_excuse(f, p)?
+        fail flight_failure(f, p, config)
+    }
+    .None
+}
+
+/// Fails with the limit or the cancellation that `f` has run into, if that is what a transfer that ended as `p` should be blamed on.
+priv fn flight_excuse(f: Flight, p: Progress) fails { Failure } {
+    // CURLE_OPERATION_TIMEDOUT comes from a system that gave up on connecting if our limit has not passed yet. While a flood lasts, nobody looks at the time.
+    if p.code == 28 || p.fault == FAULT_FLOOD { limit_check(f.limit)? }
+}
+
+/// Starts the wait for more of the body.
+priv fn flight_idle(mut f: Flight) { f.limit = limit_first(limit_in(f.idle_ms, .Idle), f.total) }
+
+/// Why there is no head. This is also when libcurl reads the files that `config` names.
+priv fn flight_failure(f: Flight, p: Progress, config: Config) -> Failure needs { Native } {
+    let refused = Native.transfer_refused(f.transfer.raw).to_str() ?? ""
+    let message = transfer_message(f.transfer)
+    defer std.text.zeroize(mut message)
+    // CURLE_SSL_CERTPROBLEM. Older releases do not say which file they could not use.
+    if config.identity is .Some(id) && p.code == 58 { message.push(" (certificate ${id.cert_file}, key ${id.key_file})") }
+    // CURLE_COULDNT_CONNECT
+    let found = if p.code == 7 && !refused.is_empty() { private_refusal(refused, f.target.host) } else { failure_of(p, message, f.target) }
+    match found {
+        // Sent twice, it could be carried out twice. The kinds of error that stand for a server out of reach tell every caller to try again. They can come up here, since libcurl starts over when the server turns HTTP/2 down, and may look up the name again before it asks us.
+        .Stale { detail } | .Request { kind: .Transport { detail } | .Connect { detail } | .Dns { detail, .. } } if p.written != 0 && !f.method.is_idempotent() => .Request(.Transport { detail: "$detail; the server may have received the request" })
+        other => other
+    }
+}
+
+/// Whether the whole answer is here, which can still have to be read.
+priv fn flight_over(f: Flight) -> bool needs { Native } {
+    let p = transfer_look(f.transfer)
+    f.bodyless || p.done != 0 && p.code == 0 && !(f.open_ended && p.shares == 0 && p.torn != 0)
+}
+
+/// The next body bytes, `max` at most, or word that there are no more. `.None` while there is nothing to say.
+priv fn flight_body(mut f: Flight, max: u64) -> Option<http.ClientBodyChunk> needs { Native } fails { Failure } {
+    // Not left to curl, which waits for a body after a 101, and after a HEAD that had one itself.
+    if f.bodyless { return .Some(http.ClientBodyChunk { data: [], done: true }) }
+    let p = transfer_look(f.transfer)
+    if p.waiting > 0 && max > 0 {
+        let data = transfer_read(mut f.transfer, max)
+        return .Some(http.ClientBodyChunk { data, done: flight_over(f) && transfer_look(f.transfer).waiting == 0 })
+    }
+    if p.waiting == 0 && p.done != 0 {
+        if flight_over(f) { return .Some(http.ClientBodyChunk { data: [], done: true }) }
+        flight_excuse(f, p)?
+        let message = transfer_message(f.transfer)
+        defer std.text.zeroize(mut message)
+        let err = failure_of(p, message, f.target)
+        if err is .Malformed { .. } { transfer_poison(mut f.transfer) }
+        fail err
+    }
+    if max == 0 { .Some(http.ClientBodyChunk { data: [], done: false }) } else { .None }
+}

@@ -1,0 +1,67 @@
+namespace curl
+
+/// A request with an engine to itself, which is what lets a call wait for it.
+priv linear struct Exchange { engine: Engine, flight: Flight }
+
+/// Sends `req` on `engine` and waits for the final response head. Whatever goes wrong, `engine` is closed.
+priv fn exchange_open(move engine: Engine, req: http.ClientRequest, target: http.Url, config: Config, total: Option<Limit>) -> (Exchange, Head) needs { Native, std.sys.Poll } fails { Failure } {
+    let flight = match try flight_new(req, target, config, limit_in(req.timeout.connect_ms, .Connect), total) {
+        .Ok(f) => move f
+        .Err(e) => {
+            engine_close(move engine)
+            fail e
+        }
+    }
+    let x = Exchange { engine, flight }
+    errdefer exchange_close(move x)
+    limit_check(x.flight.limit)?
+    transfer_start(mut x.flight.transfer, mut x.engine)?
+    let head = exchange_head(mut x, config)?
+    (move x, move head)
+}
+
+priv fn exchange_close(move x: Exchange) needs { Native, std.sys.Poll } {
+    let Exchange { engine, flight } = move x
+    flight_close(move flight)
+    engine_close(move engine)
+}
+
+/// Ends the exchange and keeps its engine if `keep` is true and the connection can carry another request.
+priv fn exchange_finish(move x: Exchange, keep: bool = true) -> Option<Engine> needs { Native, std.sys.Poll } {
+    if !keep {
+        exchange_close(move x)
+        return .None
+    }
+    // The end of a body can arrive after its last byte, which is where many callers stop reading.
+    if transfer_look(x.flight.transfer).done == 0 { engine_turn(mut x.engine) ?? () }
+    let p = transfer_look(x.flight.transfer)
+    let Exchange { engine, flight } = move x
+    flight_close(move flight)
+    // After a failure, libcurl keeps a connection with HTTP/2 whatever state that is in.
+    if p.done != 0 && p.code == 0 && p.kept != 0 && Native.engine_sound(engine.raw) { return .Some(move engine) }
+    engine_close(move engine)
+    .None
+}
+
+/// Waits for the final head.
+priv fn exchange_head(mut x: Exchange, config: Config) -> Head needs { Native, std.sys.Poll } fails { Failure } {
+    loop {
+        engine_turn(mut x.engine)?
+        let found = flight_head(mut x.flight, config)?
+        if move found is .Some(head) { break move head }
+        engine_wait(mut x.engine, x.flight.limit)?
+    }
+}
+
+/// The next body bytes, `max` at most, as soon as there are any.
+priv fn exchange_read(mut x: Exchange, max: u64) -> http.ClientBodyChunk needs { Native, std.sys.Poll } fails { Failure } {
+    // The end of the answer cannot come too late once it has been read.
+    let read = flight_over(x.flight) && (x.flight.bodyless || transfer_look(x.flight.transfer).waiting == 0)
+    limit_check(if read { .None } else { x.flight.total })?
+    flight_idle(mut x.flight)
+    loop {
+        if flight_body(mut x.flight, max)? is .Some(chunk) { break move chunk }
+        engine_wait(mut x.engine, x.flight.limit)?
+        engine_turn(mut x.engine)?
+    }
+}

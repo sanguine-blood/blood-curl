@@ -1,0 +1,432 @@
+/// Which requests go through a proxy, what it gets to see, and what it does not.
+namespace curl
+
+/// A client that sends everything through the proxy at `lb`. It may only reach public addresses, which the proxy's own is not.
+priv fn through(lb: Loopback, scheme: str, login: str) -> Config { Config { allow_http: true, proxy: Proxy.url("$scheme://${login}127.0.0.1:${lb.port}") } }
+
+test "a plain http request goes to its proxy with its whole URL" {
+    provide { Machine } {
+        with_loopback([[.Take, reply("a"), .Take, reply("b"), .Drain]]) { lb =>
+            provide { ClientWith(through(lb, "http", "al%40ice:p%25s%3a@")) } {
+                let req = http.ClientRequest.get("http://server.test:81/a/./b?c#d").with_header("X-Mine", "1")?
+                assert http.Client.execute(req)?.body == b"a"
+                assert http.Client.get("http://server.test:81?")?.body == b"b"
+            }
+            let got = lb.requests()
+            assert got[0].line() == "GET http://server.test:81/a/./b?c HTTP/1.1"
+            assert got[0].values("host") == ["server.test:81"] && got[0].values("x-mine") == ["1"]
+            // al@ice:p%s:
+            assert got[0].values("proxy-authorization") == ["Basic YWxAaWNlOnAlczo="]
+            assert got[1].line() == "GET http://server.test:81/? HTTP/1.1" && lb.connections() == 1
+        }?
+    }
+}
+
+test "an https request asks its proxy for a tunnel and keeps its own headers out of it" {
+    provide { Machine } {
+        // This long, the proxy's answer would be too much for the limit on the server's.
+        let established = "HTTP/1.1 200 Connection established\r\n${std.text.repeat("X-Proxy: ${std.text.repeat("a", 989)}\r\n", 280)}\r\n"
+        with_loopback([[.Take, send(established), .Notice]]) { lb =>
+            provide { ClientWith(through(lb, "http", "alice:hunter2@")) } {
+                let req = http.ClientRequest.get("https://server.test/secret").with_header("Authorization", "Bearer token")?.with_header("X-Mine", "1")?
+                // The client begins to talk TLS to a proxy that hangs up on it.
+                std.test.assert_eq("end", refusal_kind(req), "tls ${http.TlsErrorKind.Closed}")
+            }
+            let got = lb.requests()[0].clone()
+            assert got.line() == "CONNECT server.test:443 HTTP/1.1" && got.values("host") == ["server.test:443"]
+            assert got.values("proxy-authorization") == ["Basic YWxpY2U6aHVudGVyMg=="]
+            assert got.values("authorization").is_empty() && got.values("x-mine").is_empty() && !got.text().contains("secret")
+        }?
+    }
+}
+
+/// The kind of error that `req` ends in.
+priv fn refusal_kind(req: http.ClientRequest) -> str needs { http.Client } {
+    if (try http.Client.execute(req)) is .Err(e) { kind_of(e) } else { "ok" }
+}
+
+test "a proxy that refuses the tunnel or cannot be reached is a failed connect" {
+    provide { Machine } {
+        for status in ["403 Forbidden", "407 Proxy Authentication Required", "502 Bad Gateway"] {
+            with_loopback([[.Take, send("HTTP/1.1 $status\r\nContent-Length: 2\r\n\r\nno"), .Drain]]) { lb =>
+                provide { ClientWith(through(lb, "http", "")) } {
+                    assert refusal(http.ClientRequest.get("https://server.test/")) is .Some(.Connect { detail }) && detail.contains(status[0..3])
+                }
+            }?
+        }
+        let closed = with_loopback([]) { lb => through(lb, "http", "") }?
+        provide { ClientWith(move closed) } {
+            for scheme in ["http", "https"] { std.test.assert_eq(scheme, refusal_kind(http.ClientRequest.get("$scheme://server.test/")), "connect") }
+        }
+    }
+}
+
+test "the connect limit covers a proxy that does not answer" {
+    provide { Machine } {
+        let u = http.Url { scheme: .Https, host: "server.test", port: 443, target: "/" }
+        let right = on_time([.Take, .Drain]) { lb, _ => .Ok(outcome_at(u, through(lb, "http", ""), 200) == "timeout ${http.TimeoutPhase.Connect}") }?
+        assert right
+    }
+}
+
+test "odd characters in a proxy's password reach it as they are" {
+    provide { Machine } {
+        with_loopback([answers(1)]) { lb =>
+            provide { ClientWith(through(lb, "http", "al@ice:h@unt/er 2^\"%7B{@")) } {
+                // A slash ends the host, so this is refused, and the next is not.
+                assert refusal(http.ClientRequest.get("http://server.test/")) is .Some(.Connect { .. })
+            }
+            provide { ClientWith(through(lb, "http", "al@ice:h@un#t?er2^\"%7B{@")) } { assert http.Client.get("http://server.test/")?.body == b"hi" }
+            // al@ice:h@un#t?er2^"{{
+            assert lb.requests()[0].values("proxy-authorization") == ["Basic YWxAaWNlOmhAdW4jdD9lcjJeInt7"]
+        }?
+    }
+}
+
+/// What a GET of `u` comes to with `config`, below the checks on its URL.
+priv fn outcome_at(u: http.Url, config: Config, connect_ms: u64 = 5000) -> str needs { Native, std.sys.Poll } {
+    match try outcome_status(u, config, connect_ms) {
+        .Ok(status) => "$status"
+        .Err(f) => kind_of(failure_error(move f, .Get, ""))
+    }
+}
+
+priv fn outcome_status(u: http.Url, config: Config, connect_ms: u64) -> u16 needs { Native, std.sys.Poll } fails { Failure } {
+    let req = http.ClientRequest.get("").with_timeout(.{ connect_ms, ..OFF })
+    let (x, head) = exchange_open(engine_open()?, req, u, config, limit_in(10_000, .Total))?
+    let Head { status, .. } = move head
+    exchange_close(move x)
+    status
+}
+
+test "a SOCKS proxy gets the name to look up, the credentials and then the plain request" {
+    provide { Machine } {
+        // Asks for a password, takes it, then reports a connection.
+        let script: Vec<Act> = [.Sip, .Send([5, 2]), .Sip, .Send([1, 0]), .Sip, .Send([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]), .Take, reply("hi"), .Drain]
+        with_loopback([script]) { lb =>
+            provide { ClientWith(through(lb, "socks5h", "al%40ice:hunter2@")) } { assert http.Client.get("http://server.test/x")?.body == b"hi" }
+            let got = lb.requests()
+            // The ways to log in that the client knows: none and a password.
+            assert got[0].head == b"\x05\x02\x00\x02"
+            assert got[1].head == b"\x01\x06al@ice\x07hunter2"
+            assert got[2].head == b"\x05\x01\x00\x03\x0bserver.test\x00\x50"
+            assert got[3].line() == "GET /x HTTP/1.1"
+        }?
+    }
+}
+
+test "a SOCKS proxy looks up every name, whichever scheme it is given" {
+    provide { Machine } {
+        let cases: Vec<(str, str, Vec<u8>)> = [
+            ("socks", "server.test", b"\x04\x01\x00\x50\x00\x00\x00\x01\x00server.test\x00".to_vec()),
+            ("socks4", "server.test", b"\x04\x01\x00\x50\x00\x00\x00\x01\x00server.test\x00".to_vec()),
+            ("socks4a", "server.test", b"\x04\x01\x00\x50\x00\x00\x00\x01\x00server.test\x00".to_vec()),
+            ("socks5", "server.test", b"\x05\x01\x00\x03\x0bserver.test\x00\x50".to_vec()),
+            ("socks5h", "server.test", b"\x05\x01\x00\x03\x0bserver.test\x00\x50".to_vec()),
+            // There is nothing to look up here, and not every proxy knows SOCKS4a.
+            ("socks", "192.0.2.1", b"\x04\x01\x00\x50\xc0\x00\x02\x01\x00".to_vec()),
+            ("socks4", "192.0.2.1", b"\x04\x01\x00\x50\xc0\x00\x02\x01\x00".to_vec()),
+            ("socks5", "192.0.2.1", b"\x05\x01\x00\x01\xc0\x00\x02\x01\x00\x50".to_vec()),
+        ]
+        for (scheme, host, want) in cases {
+            let script: Vec<Act> = if want[0] == 4 { [.Sip, .Send([0, 90, 0, 0, 0, 0, 0, 0])] } else { [.Sip, .Send([5, 0]), .Sip, .Send([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])] }
+            for act in [Act.Take, reply("hi"), .Drain] { script.push(act.clone()) }
+            with_loopback([script]) { lb =>
+                let config = Config { allow_private_ips: true, ..through(lb, scheme, "") }
+                provide { ClientWith(move config) } { assert http.Client.get("http://$host/")?.body == b"hi" }
+                let got = lb.requests()
+                std.test.assert_eq("$scheme for $host", std.enc.hex_str(got[got.len() - 2].head.view_of()), std.enc.hex_str(want.view_of()))
+            }?
+        }
+    }
+}
+
+test "a SOCKS proxy that refuses is a failed connect" {
+    provide { Machine } {
+        // It wants none of our ways to log in, or does not reach the server.
+        let scripts: Vec<Vec<Act>> = [[.Sip, .Send([5, 0xff]), .Drain], [.Sip, .Send([5, 0]), .Sip, .Send([5, 4, 0, 1, 0, 0, 0, 0, 0, 0]), .Drain]]
+        for script in scripts {
+            with_loopback([script.clone()]) { lb =>
+                provide { ClientWith(through(lb, "socks5h", "")) } { assert refusal_kind(http.ClientRequest.get("http://server.test/")) == "connect" }
+            }?
+        }
+    }
+}
+
+test "an answer counts even if the server gave it before the request and hung up" {
+    provide { Machine } {
+        // Only with a proxy can a test be sure that the server is that quick.
+        with_loopback([[.Sip, .Send(b"\x00\x5a\x00\x00\x00\x00\x00\x00HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec())]]) { lb =>
+            let config = Config { allow_private_ips: true, ..through(lb, "socks4", "") }
+            provide { ClientWith(move config) } { assert http.Client.get("http://192.0.2.1/")?.body == b"hi" }
+        }?
+    }
+}
+
+test "a private address in a URL is refused even when a proxy would connect to it" {
+    provide { Machine } {
+        with_loopback([[.Drain]]) { lb =>
+            provide { ClientWith(through(lb, "http", "")) } {
+                for host in ["10.0.0.1", "127.0.0.1", "[fd00::1]"] {
+                    for scheme in ["http", "https"] { assert refusal(http.ClientRequest.get("$scheme://$host/")) is .Some(.Connect { detail }) && detail.starts_with("private address ") }
+                }
+            }
+            assert lb.connections() == 0
+        }?
+    }
+}
+
+test "a proxy that is given by name can have a private address" {
+    provide { Machine } {
+        with_loopback([answers(1)]) { lb =>
+            provide { ClientWith(Config { allow_http: true, proxy: Proxy.url("http://localhost:${lb.port}") }) } {
+                std.test.assert_eq("answer", told([try http.Client.get("http://server.test/")]), ["hi"])
+            }
+        }?
+    }
+}
+
+test "a proxy without a port has the one that libcurl uses" {
+    for (text, port) in [("proxy.test", 1080u16), ("http://proxy.test", 1080), ("https://proxy.test", 443), ("socks5h://proxy.test", 1080), ("https://proxy.test:8443", 8443), ("http://[::1]", 1080)] {
+        let (_, own) = route_own(route_parse(text)?)
+        std.test.assert_eq(text, own, port)
+    }
+}
+
+test "loopback hosts are reached without the proxy" {
+    provide { Machine } {
+        // Nothing listens at the proxy's address, so whatever went there would fail.
+        let port = with_loopback([]) { lb => lb.port }?
+        provide { ClientWith(Config { proxy: Proxy.url("http://127.0.0.1:$port"), ..local() }) } {
+            with_loopback([answers(1), answers(1)]) { lb =>
+                for host in ["127.0.0.1", "localhost"] { assert http.Client.get("http://$host:${lb.port}/")?.body == b"hi" }
+                assert lb.requests()[0].line() == "GET / HTTP/1.1"
+            }?
+        }
+    }
+}
+
+test "a name that is reached without the proxy is still judged when it is dialled" {
+    provide { Machine, ClientWith(Config { allow_http: true, proxy: Proxy.url("http://127.0.0.1:1") }) } {
+        with_loopback([[.Drain]]) { lb =>
+            assert refusal(http.ClientRequest.get("http://localhost:${lb.port}/")) is .Some(.Connect { detail }) && detail.starts_with("private address ")
+            assert lb.connections() == 0
+        }?
+    }
+}
+
+test "a host on the bypass list is reached without the proxy" {
+    provide { Machine } {
+        // No resolver asks the network about a label this long.
+        let host = "${std.text.repeat("a", 64)}.test"
+        let u = http.Url { scheme: .Http, host: host.clone(), port: 80, target: "/" }
+        with_loopback([answers(1)]) { lb =>
+            let config = through(lb, "http", "")
+            assert outcome_at(u, config) == "200"
+            config.proxy = std.mem.replace(mut config.proxy, Proxy.none()).with_bypass(["b.test", host.clone()])
+            assert outcome_at(u, config) == "dns $host"
+        }?
+    }
+}
+
+/// Whether a request to `host` goes straight there, given `list` as it could be in `no_proxy`.
+priv fn direct(list: str, host: str) -> bool { bypasses(host_list(list), host) }
+
+test "a bypass list has names with everything below them, addresses, blocks and the star" {
+    let cases: Vec<(str, str, bool)> = [
+        ("", "a.test", false),
+        ("*", "a.test", true),
+        ("*", "10.0.0.1", true),
+        ("a.test", "a.test", true),
+        ("a.test", "b.a.test", true),
+        ("a.test", "ba.test", false),
+        ("a.test", "a.test.example", false),
+        (".a.test", "a.test", true),
+        ("*.a.test", "b.a.test", true),
+        ("*a.test", "a.test", false),
+        ("a.test*", "a.test", false),
+        ("A.Test.", "b.a.test", true),
+        ("a.test", "a.test.", true),
+        ("x, a.test ,y", "a.test", true),
+        ("x a.test\ty", "a.test", true),
+        (",, ,", "a.test", false),
+        (".", "a.test", false),
+        ("10.0.0.1", "10.0.0.1", true),
+        ("10.0.0.1", "10.0.0.10", false),
+        ("10.0.0.0/8", "10.9.9.9", true),
+        ("10.0.0.0/8", "11.0.0.1", false),
+        ("10.0.0.0/99", "10.0.0.1", false),
+        // An address has no parent domain.
+        ("0.0.1", "10.0.0.1", false),
+        ("fd00::/8", "[fd12::1]", true),
+        ("[fd12::1]", "[fd12::1]", true),
+        ("fd12::1", "[fd12::2]", false),
+        // Always, list or no list.
+        ("", "localhost", true),
+        ("", "a.localhost", true),
+        ("", "localhost.", true),
+        ("", "notlocalhost", false),
+        ("", "127.9.9.9", true),
+        ("", "128.0.0.1", false),
+        ("", "[::1]", true),
+        ("", "[::2]", false),
+        ("", "[::ffff:127.0.0.1]", true),
+    ]
+    for (list, host, want) in cases { std.test.assert_eq("$list for $host", direct(list, host), want) }
+}
+
+test "the environment names the proxies, in lower case first, and HTTP_PROXY does not count" {
+    // Which variables are set, each to its own name, and the proxies that should come of it.
+    let cases: Vec<(Vec<str>, str, str)> = [
+        ([], "", ""),
+        (["http_proxy"], "http_proxy", ""),
+        (["HTTP_PROXY"], "", ""),
+        (["https_proxy", "HTTPS_PROXY"], "", "https_proxy"),
+        (["HTTPS_PROXY", "ALL_PROXY"], "ALL_PROXY", "HTTPS_PROXY"),
+        (["all_proxy", "ALL_PROXY"], "all_proxy", "all_proxy"),
+        (["http_proxy", "HTTP_PROXY", "all_proxy"], "http_proxy", "all_proxy"),
+    ]
+    for (names, for_http, for_https) in cases {
+        provide { std.sys.Env.Test } {
+            for n in names { std.sys.Env.Test.set(n, "${n}.test") }
+            let p = Proxy.from_env()
+            std.test.assert_eq("http with $names", p.http ?? "", named(for_http))
+            std.test.assert_eq("https with $names", p.https ?? "", named(for_https))
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("https_proxy", "")
+        std.sys.Env.Test.set("all_proxy", "all.test")
+        std.sys.Env.Test.set("NO_PROXY", "a.test, b.test")
+        let p = Proxy.from_env()
+        assert p.https == .Some("all.test") && p.bypass == ["a.test", "b.test"]
+        std.sys.Env.Test.set("no_proxy", "c.test")
+        assert Proxy.from_env().bypass == ["c.test"]
+    }
+}
+
+/// The value that the test above gives a variable, or nothing for no variable.
+priv fn named(name: str) -> str { if name.is_empty() { "" } else { "${name}.test" } }
+
+test "a proxy URL needs a scheme that libcurl knows and an address, and nothing after it" {
+    let good: Vec<(str, str, str, str)> = [
+        ("proxy.test", "http", "", "proxy.test"),
+        ("proxy.test:3128", "http", "", "proxy.test:3128"),
+        ("HTTP://Proxy.test:3128/", "http", "", "Proxy.test:3128"),
+        ("https://my_proxy", "https", "", "my_proxy"),
+        ("socks5h://[::1]:1080", "socks5h", "", "[::1]:1080"),
+        // The way that desktops write it into `all_proxy`.
+        ("socks://proxy.test:1080/", "socks", "", "proxy.test:1080"),
+        ("http://[::1]", "http", "", "[::1]"),
+        ("http://alice@proxy.test", "http", "alice", "proxy.test"),
+        ("alice:hunter2@proxy.test:1", "http", "alice:hunter2", "proxy.test:1"),
+        ("http://a:b@c@proxy.test:1", "http", "a:b@c", "proxy.test:1"),
+        ("http://a%20b:%c3%a9%2@proxy.test", "http", "a%20b:%c3%a9%2", "proxy.test"),
+        ("999999999999999999999999.example:8080", "http", "", "999999999999999999999999.example:8080"),
+        ("http://proxy.test:08080", "http", "", "proxy.test:08080"),
+        ("http://unix:3128", "http", "", "unix:3128"),
+        ("http://[::]:8080", "http", "", "[::]:8080"),
+        ("http://[1::]:8080", "http", "", "[1::]:8080"),
+        ("http://[::ffff:127.0.0.1]:8080", "http", "", "[::ffff:127.0.0.1]:8080"),
+    ]
+    for (text, scheme, login, address) in good {
+        let r = route_parse(text)?
+        std.test.assert_eq(text, "${r.scheme} ${r.login} ${r.address}", "$scheme $login $address")
+    }
+    for bad in ["", "http://", "://a", "ftp://proxy.test", "http://proxy.test:0", "http://proxy.test:00000", "http://proxy.test:", "http://proxy.test:99999", "http://a b", "http://proxy.test/path", "http://proxy.test?", "http://proxy.test#", "http://alice:12/3@proxy.test", "http://127.1:80", "http://0x7f000001:80", "http://127.0.0.0x1:80", "http://0x7f.0x1:80", "http://0x:80", "http://0x7f000001.:80", "http://0177.0.0.1:80", "http://2130706433:80", "unix:3128", "UNIX:3128", "unix:/x", "http://::1", "http://[1::2::3]:80", "http://[fe80::1%en0]:80", "http://[::1]x", "http://[]", "http://[::1", "999999999999999999999999.1.1.1:8080", "http://[::ffff:999999999999999999999999.1.1.1]:8080"] {
+        std.test.assert_eq(bad, (try route_parse(bad)) is .Err, true)
+    }
+}
+
+test "a proxy's login has no control character" {
+    // Releases such as 8.7.1 would do without the proxy, and say nothing.
+    for c in ["\n", "\u{1f}", "\u{7f}", "%00", "%0a", "%0D", "%1f", "%7F"] {
+        for login in ["al${c}ice:hunter2", "alice:${c}", "alice:hunter2${c}"] { assert (try route_parse("http://$login@proxy.test:1")) is .Err(.Request { kind: .Connect { .. } }) }
+    }
+}
+
+test "a request that leaves without its proxy is judged like any other" {
+    provide { Machine } {
+        // One of the few private addresses for which a proxy is asked and which lead nowhere but here.
+        let u = http.Url { scheme: .Http, host: "0.0.0.0", port: 1, target: "/" }
+        for proxy in ["127.0.0.1:1", "0.0.0.0:2", "proxy.test:2", "proxy.test"] {
+            let e = engine_open()?
+            defer engine_close(move e)
+            let t = request_transfer(http.ClientRequest.get(""), u, Config { allow_http: true, proxy: Proxy.url(proxy) }, .None)?
+            defer transfer_close(move t)
+            // What libcurl does when it cannot read the login.
+            transfer_text(mut t, c"PROXY", [])?
+            transfer_start(mut t, mut e)?
+            run_out(mut e, t)?
+            std.test.assert_eq(proxy, Native.transfer_refused(t.raw).to_str() ?? "", "0.0.0.0")
+        }
+    }
+}
+
+test "a proxy's user and password stay out of every error" {
+    provide { Machine } {
+        let port = with_loopback([]) { lb => lb.port }?
+        let settings: Vec<str> = ["http://alice:hunter2@127.0.0.1:$port", "https://alice:hunter2@127.0.0.1:$port", "socks4a://alice:hunter2@127.0.0.1:$port", "socks5h://alice:hunter2@127.0.0.1:$port", "ftp://alice:hunter2@127.0.0.1", "http://alice:hunter2@a b", "alice:hunter2", "alice:hunter2://127.0.0.1", "http://alice:hunter2/@127.0.0.1", "http://alice#x:hunter2@127.0.0.1:$port", "http://alice?x:hunter2@127.0.0.1:$port", "http://127.0.0.1:$port#hunter2@${std.text.repeat("a", 64)}.test:1", "http://al%0aice:hunter2@127.0.0.1:$port"]
+        for text in settings {
+            provide { ClientWith(Config { allow_http: true, proxy: Proxy.url(text) }) } {
+                for scheme in ["http", "https"] {
+                    let shown = if (try http.Client.get("$scheme://server.test/")) is .Err(e) { std.text.show(e) } else { "hunter2" }
+                    std.test.assert_eq("$text: $shown", shown.contains(": connect: ") && !shown.contains("alice") && !shown.contains("hunter2"), true)
+                }
+            }
+        }
+        with_loopback([[.Take, send("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n")]]) { lb =>
+            provide { ClientWith(through(lb, "http", "alice:hunter2@")) } {
+                let shown = if (try http.Client.get("https://server.test/")) is .Err(e) { std.text.show(e) } else { "hunter2" }
+                assert shown.contains("407") && !shown.contains("alice") && !shown.contains("hunter2")
+            }
+        }?
+    }
+    // libcurl quotes the whole URL, or what it takes for the host.
+    for (code, said, want) in [
+        (4i32, "Unsupported proxy 'https://alice:hunter2@proxy.test:443', libcurl is built without the HTTPS-proxy support.", "does not support that kind of proxy"),
+        (7, "Unsupported proxy scheme for 'nonsense://alice:hunter2@proxy.test:443'", "does not support that kind of proxy"),
+        (5, "Unsupported proxy syntax in 'http://alice:hunter2@proxy.test:443': Malformed input to a URL function", "cannot read the proxy setting"),
+        (5, "Could not resolve proxy: alice:hunter2", "cannot find the proxy"),
+        (5, "Couldn't resolve proxy 'alice:hunter2'", "cannot find the proxy"),
+    ] {
+        let e = failure_error(failure_of(Progress { code, done: 1 }, said, http.parse_url("https://server.test/")?), .Get, "")
+        assert kind_of(e) == "connect" && std.text.show(e).contains(want) && !std.text.show(e).contains("alice") && !std.text.show(e).contains("hunter2")
+    }
+}
+
+test "wiping a proxy setting leaves nothing of it" {
+    let p = Proxy.url("http://alice:hunter2@a-proxy-with-a-long-name.test:3128")
+    Proxy.wipe(mut p)
+    assert p.http is .None && p.https is .None && std.text.show(p) == "Proxy.none"
+    let c = Config { proxy: Proxy.none().with_http("http://u:pw@a.test:80").with_https("https://u:pw@b.test:443") }
+    assert c.proxy.http == .Some("http://u:pw@a.test:80") && c.proxy.https == .Some("https://u:pw@b.test:443")
+    Config.wipe(mut c)
+    assert c.proxy.http is .None && c.proxy.https is .None
+}
+
+test "an IPv6 literal proxy works with allow_private_ips false" {
+    provide { Machine } {
+        if !has_ipv6() { return }
+        with_loopback([answers(1)], std.sys.SocketAddr.localhost_v6(0)) { lb =>
+            provide { ClientWith(Config { allow_http: true, proxy: Proxy.none().with_http("http://[::1]:${lb.port}") }) } {
+                assert http.Client.get("http://server.test/")?.body == b"hi"
+            }
+        }?
+    }
+}
+
+test "only an https proxy marks a plain http route as veiled" {
+    provide { Machine } {
+        let u = http.parse_url("http://server.test/")?
+        for (scheme, want) in [("http", false), ("socks5", false), ("https", true)] {
+            let t = transfer_open()?
+            defer transfer_close(move t)
+            let cfg = Config { allow_http: true, proxy: Proxy.url("$scheme://127.0.0.1:8080") }
+            std.test.assert_eq(scheme, request_route(mut t, u, cfg)?, want)
+        }
+        let t = transfer_open()?
+        defer transfer_close(move t)
+        assert !request_route(mut t, u, Config { allow_http: true })?
+    }
+}

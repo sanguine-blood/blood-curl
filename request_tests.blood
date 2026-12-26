@@ -1,0 +1,233 @@
+/// What a request looks like on the wire, checked against the bytes the server read, and which requests never get there.
+namespace curl
+
+/// What the server read when it was sent `req`, whose URL is only a target.
+@inline
+priv fn wire(move req: http.ClientRequest) -> Taken needs { http.Client, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { http.ClientError, std.sys.IoError } {
+    with_loopback([[.Take, reply("hi"), .Drain]]) { lb =>
+        req.url = lb.url(req.url)
+        let _ = http.Client.execute(req)?
+        lb.requests()[0].clone()
+    }?
+}
+
+/// The header lines, sorted because curl's order is its own business, with the port cut from `Host`.
+priv fn Taken.headers(t: Taken) -> Vec<str> {
+    let lines = [line.clone() for line in t.text().trim().lines()]
+    let out: Vec<str> = []
+    for i in 1..lines.len() { out.push(if lines[i].starts_with("Host: 127.0.0.1:") { "Host: 127.0.0.1" } else { lines[i].clone() }) }
+    out.sort()
+    out
+}
+
+test "a method without a body sends exactly these lines" {
+    provide { Machine, ClientWith(local()) } {
+        let methods: Vec<http.Method> = [.Get, .Head, .Delete, .Options, .Trace, .Query]
+        for m in methods {
+            let got = wire(http.ClientRequest.new(m, "/a?x=1"))?
+            assert got.line() == "${http.method_name(m)} /a?x=1 HTTP/1.1"
+            assert got.headers() == ["Accept: */*", "Host: 127.0.0.1", "User-Agent: $USER_AGENT"]
+            assert got.body.is_empty()
+        }
+    }
+}
+
+test "a body goes out as given with its length and type" {
+    provide { Machine, ClientWith(local()) } {
+        let methods: Vec<http.Method> = [.Post, .Put, .Patch, .Delete, .Options, .Get, .Head, .Query]
+        for m in methods {
+            let got = wire(http.ClientRequest.new(m, "/").with_text_body("h\u{e9}llo"))?
+            assert got.line() == "${http.method_name(m)} / HTTP/1.1"
+            assert got.headers() == ["Accept: */*", "Content-Length: 6", "Content-Type: text/plain; charset=utf-8", "Host: 127.0.0.1", "User-Agent: $USER_AGENT"]
+            assert got.body == std.bytes.of_str("h\u{e9}llo")
+        }
+        let raw: Vec<u8> = [0, 255, 10, 13, 0]
+        let got = wire(http.ClientRequest.post("/").with_bytes_body(raw.clone()))?
+        assert got.values("content-type") == ["application/octet-stream"] && got.body == raw
+        let json = wire(http.ClientRequest.put("/").with_json_body("{}"))?
+        assert json.values("content-type") == ["application/json"] && json.body == b"{}"
+    }
+}
+
+test "an empty POST, PUT or PATCH says that its body is empty" {
+    provide { Machine, ClientWith(local()) } {
+        let methods: Vec<http.Method> = [.Post, .Put, .Patch]
+        for m in methods {
+            let got = wire(http.ClientRequest.new(m, "/"))?
+            assert got.headers() == ["Accept: */*", "Content-Length: 0", "Host: 127.0.0.1", "User-Agent: $USER_AGENT"]
+        }
+    }
+}
+
+test "a large body arrives whole and without asking first" {
+    provide { Machine, ClientWith(local()) } {
+        let body: Vec<u8> = [pattern(i) for i in 0u64..3_000_000]
+        let got = wire(http.ClientRequest.post("/").with_bytes_body(body.clone()))?
+        assert got.values("expect").is_empty() && got.values("content-length") == ["3000000"]
+        assert got.body == body
+    }
+}
+
+/// Opens a POST of `len` bytes, which are gone when this returns.
+priv fn post_and_forget(url: str, len: u64) -> http.BodyHandle needs { http.Client } fails { http.ClientError } {
+    let body: Vec<u8> = [pattern(i) for i in 0u64..len]
+    let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.post(url).with_bytes_body(move body))?)
+    handle
+}
+
+test "the rest of a body goes out after the caller has dropped the request" {
+    provide { Machine, ClientWith(local()) } {
+        let len: u64 = 3_000_000
+        // The answer begins before the body has been read, and is over when all of it has.
+        with_loopback([[.TakeHead, send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"), .Hold, .TakeBody, send("ok"), .Drain]]) { lb =>
+            let handle = post_and_forget(lb.url("/"), len)?
+            defer http.Client.close_body_quiet(move handle)
+            lb.release()
+            assert http.Client.read_body(mut handle, 100)?.data == b"ok"
+            assert std.bytes.eq(lb.requests()[0].body, [pattern(i) for i in 0u64..len])
+        }?
+    }
+}
+
+test "the caller's headers go out as they are, in order, instead of the defaults" {
+    provide { Machine, ClientWith(local()) } {
+        let req = http.ClientRequest.post("/").with_text_body("x").with_header("user-agent", "mine/1")?.with_header("ACCEPT", "text/html")?.with_header("Content-Type", "a/b")?
+        req = req.with_added_header("X-Twice", "1")?.with_added_header("X-Other", "o")?.with_added_header("X-Twice", "2")?
+        req = req.with_added_header("X-Empty", "")?.with_added_header("X-Blank", " ")?.with_added_header("X-Text", "caf\u{e9}; q=\"a:b\"")?
+        let got = wire(req)?
+        assert got.values("user-agent") == ["mine/1"] && got.values("accept") == ["text/html"] && got.values("content-type") == ["a/b"]
+        assert got.values("x-twice") == ["1", "2"] && got.values("x-text") == ["caf\u{e9}; q=\"a:b\""]
+        assert got.values("x-empty") == [""] && got.values("x-blank") == [""]
+        assert got.text().contains("user-agent: mine/1\r\n") && got.text().contains("ACCEPT: text/html\r\n")
+    }
+}
+
+test "a header value may hold any byte from 0x80 up" {
+    provide { Machine, ClientWith(local()) } {
+        let req = http.ClientRequest.get("/")
+        req.headers.set_bytes("X-Raw", [0xff, 0x80, ' ', 0xe9])?
+        let got = wire(req)?
+        assert std.bytes.find(got.head, 0, got.head.len(), b"X-Raw: \xff\x80 \xe9\r\n") < got.head.len()
+    }
+}
+
+test "the target reaches the server as it was written" {
+    provide { Machine, ClientWith(local()) } {
+        for target in ["/", "/?", "/a?", "/a/./b/../c", "//a//b", "/%2e%2e/%41", "/a?b=c&d=%20+?/", "/?a[]=1", "/a;b=c,d~!$'()*:@_-."] {
+            assert wire(http.ClientRequest.get(target))?.line() == "GET $target HTTP/1.1"
+        }
+        assert wire(http.ClientRequest.get("?q"))?.line() == "GET /?q HTTP/1.1"
+        assert wire(http.ClientRequest.get("/a#part"))?.line() == "GET /a HTTP/1.1"
+    }
+}
+
+/// What the server reads and how the transfer ends when libcurl gets `url` by itself, without the target that every request of ours comes with.
+priv fn libcurls_own(url: str, lb: Loopback) -> (Vec<str>, i32) needs { Native, std.sys.Poll } fails { Failure } {
+    let req = http.ClientRequest.get("http://a.test/")
+    let e = engine_open()?
+    defer engine_close(move e)
+    let t = request_transfer(req, request_check(req, local())?, local(), .None)?
+    defer transfer_close(move t)
+    transfer_text(mut t, c"URL", url)?
+    transfer_unset(mut t, c"REQUEST_TARGET")?
+    transfer_start(mut t, mut e)?
+    run_out(mut e, t)?
+    ([r.line() for r in lb.requests()], transfer_look(t).code)
+}
+
+test "libcurl does not tidy up a path and speaks nothing but HTTP" {
+    provide { Machine } {
+        with_loopback([answers(1)]) { lb =>
+            // CURLE_UNSUPPORTED_PROTOCOL
+            for url in ["ftp://127.0.0.1:${lb.port}/", "file:///etc/hosts"] { std.test.assert_eq(url, libcurls_own(url, lb)?, ([], 1)) }
+            assert libcurls_own(lb.url("/a/./b/../c"), lb)? == (["GET /a/./b/../c HTTP/1.1"], 0)
+        }?
+    }
+}
+
+test "a host name is looked up, and the server sees the name" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.Take, reply("hi"), .Drain]]) { lb =>
+            assert http.Client.get("http://LOCALHOST:${lb.port}/")?.body == b"hi"
+            assert lb.requests()[0].values("host") == ["localhost:${lb.port}"]
+        }?
+    }
+}
+
+test "an IPv6 address is dialled, and the server sees it in brackets" {
+    provide { Machine, ClientWith(local()) } {
+        if !has_ipv6() { return }
+        with_loopback([[.Take, reply("hi"), .Drain]], std.sys.SocketAddr.localhost_v6(0)) { lb =>
+            assert http.Client.get("http://[::1]:${lb.port}/")?.body == b"hi"
+            assert lb.requests()[0].values("host") == ["[::1]:${lb.port}"]
+        }?
+    }
+}
+
+/// The reason `req` was refused, when it was.
+priv fn refusal(req: http.ClientRequest) -> Option<http.RequestError> needs { http.Client } {
+    if (try http.Client.execute(req)) is .Err(.Request { kind, .. }) { .Some(kind.clone()) } else { .None }
+}
+
+test "requests that must not go out are refused before a connection is made" {
+    provide { Machine, ClientWith(local()) } {
+        // Nothing listens there, so a request that got through would end in `Connect`.
+        let url = "http://127.0.0.1:9/x"
+        let refused: Vec<http.ClientRequest> = [
+            http.ClientRequest.new(.Connect, url),
+            http.ClientRequest.get(url).with_header("Host", "other")?,
+            http.ClientRequest.get(url).with_header("content-length", "3")?,
+            http.ClientRequest.get(url).with_header("Transfer-Encoding", "chunked")?,
+            http.ClientRequest.get(url).with_header("Connection", "close, Host")?,
+            http.ClientRequest.get(url).with_header("Expect", "100-continue")?,
+            http.ClientRequest.new(.Trace, url).with_text_body("x"),
+            http.ClientRequest.new(.Trace, url).with_header("Cookie", "a=b")?,
+        ]
+        for req in refused { assert refusal(req) == .Some(.InvalidUrl { detail: "bad url: 127.0.0.1/x" }) }
+        for bad in ["", "127.0.0.1", "ftp://127.0.0.1/", "http://", "http://a b/", "http://a/\r\nX: y", "http://me@127.0.0.1/", "http://127.0.0.1:0/", "http://127.0.0.1:99999/"] {
+            assert refusal(http.ClientRequest.get(bad)) == .Some(.InvalidUrl { detail: "bad url: $bad" })
+        }
+        // curl would take each of these for 127.0.0.1.
+        for host in ["127.1", "2130706433", "0x7f.0.0.1", "0177.0.0.1"] {
+            assert refusal(http.ClientRequest.get("http://$host:9/")) == .Some(.InvalidUrl { detail: "bad url: http://$host:9/" })
+        }
+    }
+}
+
+test "plain http has to be allowed" {
+    provide { Machine, ClientWith(Config { allow_private_ips: true }) } {
+        assert refusal(http.ClientRequest.get("http://127.0.0.1:9/")) == .Some(.Insecure)
+    }
+}
+
+test "the configured user agent is sent, or none at all" {
+    provide { Machine } {
+        provide { ClientWith(Config { allow_http: true, allow_private_ips: true, user_agent: "mine/2" }) } {
+            assert wire(http.ClientRequest.get("/"))?.values("user-agent") == ["mine/2"]
+        }
+        provide { ClientWith(Config { allow_http: true, allow_private_ips: true, user_agent: "" }) } {
+            assert wire(http.ClientRequest.get("/"))?.values("user-agent").is_empty()
+        }
+    }
+}
+
+test "a user agent cannot smuggle in a header" {
+    provide { Machine, ClientWith(Config { allow_http: true, allow_private_ips: true, user_agent: "a\r\nX-Evil: 1" }) } {
+        assert refusal(http.ClientRequest.get("http://127.0.0.1:9/")) is .Some(.InvalidHeader { .. })
+    }
+}
+
+test "request_closes recognizes close tokens without matching substrings" {
+    for (val, want) in [
+        ("close", true),
+        ("CLOSE", true),
+        ("keep-alive, \tClose\t", true),
+        (",close,", true),
+        ("close-ish", false),
+        ("keep-alive", false),
+        ("", false),
+    ] {
+        let req = http.ClientRequest.get("http://127.0.0.1:9/").with_header("Connection", val)?
+        std.test.assert_eq(val, request_closes(req), want)
+    }
+}

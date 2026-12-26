@@ -1,0 +1,47 @@
+namespace curl
+
+/// An engine with nothing to do, whose connection to `origin` is still open. `since_ns` is on the clock of `Native.uptime_ns`, as is every `now_ns` here.
+priv linear struct Idle { engine: Engine, origin: str, since_ns: u64 }
+
+/// How long an idle connection is worth keeping, whether or not the computer sleeps meanwhile. Servers commonly close theirs after one or two minutes.
+priv const IDLE_MAX_NS: u64 = 90_000_000_000
+
+/// Idle engines, the longest idle first.
+priv linear struct Pool { idle: Vec<Idle>, max: u64 }
+
+priv fn pool_new(max: u32) -> Pool { Pool { idle: Vec.new_linear(), max: max.to_u64() } }
+
+/// Takes the most recently used engine for `origin`. Engines that have been idle for too long go to `expired`, for the caller to close once it holds no lock.
+priv fn pool_take(mut p: Pool, origin: str, now_ns: u64, mut expired: Vec<Idle>) -> Option<Engine> {
+    while p.idle.len() > 0 && now_ns.saturating_sub(p.idle[0].since_ns) > IDLE_MAX_NS {
+        if p.idle.try_remove(0) is .Some(old) { expired.push_linear(move old) }
+    }
+    let i = p.idle.len()
+    while i > 0 {
+        i -= 1
+        if p.idle[i].origin == origin {
+            let .Some(found) = p.idle.try_remove(i) else { return .None }
+            let Idle { engine, .. } = move found
+            return .Some(move engine)
+        }
+    }
+    .None
+}
+
+/// Keeps `engine` for the next request to `origin`. The longest idle one makes room when the pool is full.
+priv fn pool_put(mut p: Pool, move engine: Engine, origin: str, now_ns: u64, mut expired: Vec<Idle>) {
+    p.idle.push_linear(Idle { engine, origin: origin.clone(), since_ns: now_ns })
+    while p.idle.len() > p.max {
+        if p.idle.try_remove(0) is .Some(old) { expired.push_linear(move old) }
+    }
+}
+
+priv fn idle_close(move i: Idle) needs { Native, std.sys.Poll } {
+    let Idle { engine, .. } = move i
+    engine_close(move engine)
+}
+
+priv fn pool_close(move p: Pool) needs { Native, std.sys.Poll } {
+    let Pool { idle, .. } = move p
+    idle.drain_with { move i => idle_close(move i) }
+}

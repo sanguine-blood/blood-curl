@@ -1,0 +1,79 @@
+/// Servers and proxies that keep sending what leads nowhere. libcurl reads on for as long as there is something to read, and looks at no limit meanwhile.
+namespace curl
+
+/// Sends `unit` without end.
+priv fn endless(unit: [u8]) -> Act {
+    let bytes: Vec<u8> = []
+    while bytes.len() < 60_000 { bytes.push_bytes(unit) }
+    .Flood { bytes }
+}
+
+/// Floods that come while a connection is being made: what they are, whether it is a proxy that sends them, and its script. A TLS library can also refuse one by itself.
+priv fn floods() -> Vec<(str, bool, Vec<Act>)> {
+    [
+        ("warnings", false, [.Sip, endless(b"\x15\x03\x03\x00\x02\x01\x5a")]),
+        ("requests for a new handshake", false, [.Sip, endless(b"\x16\x03\x03\x00\x04\x00\x00\x00\x00")]),
+        ("a refusal with a long body", true, [.Take, send("HTTP/1.1 407 No\r\nContent-Length: 99999999999\r\n\r\n"), endless(b"x")]),
+        ("a refusal in chunks", true, [.Take, send("HTTP/1.1 407 No\r\nTransfer-Encoding: chunked\r\n\r\n"), endless(b"1\r\nx\r\n")]),
+    ]
+}
+
+/// The URL and the settings for a request that runs into the flood of `lb`.
+priv fn into_flood(lb: Loopback, proxied: bool) -> (str, Config) {
+    if proxied { ("https://server.test/", Config { proxy: Proxy.url("http://127.0.0.1:${lb.port}"), ..local() }) } else { ("https://127.0.0.1:${lb.port}/", local()) }
+}
+
+test "a flood ends a request that has no limit" {
+    provide { Machine } {
+        for (what, proxied, script) in floods() {
+            with_loopback([script.clone()]) { lb =>
+                let (url, config) = into_flood(lb, proxied)
+                provide { ClientWith(move config) } {
+                    let began = std.sync.wait_clock_ns()
+                    let why = open_error(url, OFF)
+                    let right = if proxied { why is .Some(.Connect { detail }) && detail.contains("kept sending") } else { why is .Some(.Tls { .. }) }
+                    std.test.assert_eq("$what: $why after ${ms_since(began)} ms", right && ms_since(began) < 5000, true)
+                }
+            }?
+        }
+    }
+}
+
+test "a request that runs out of time in a flood says so" {
+    provide { Machine } {
+        for (what, proxied, script) in floods() {
+            if !proxied { continue }
+            // Pause briefly before flooding so total_ms=10 expires before SETUP_MAX bytes can arrive regardless of watcher tick phase.
+            let delayed: Vec<Act> = [script[0].clone(), script[1].clone(), .Rest(20), script[2].clone()]
+            with_loopback([delayed.clone(), delayed]) { lb =>
+                let (url, config) = into_flood(lb, proxied)
+                let req = http.ClientRequest.get(url).with_timeout(.{ total_ms: 10, ..OFF })
+                provide { ClientWith(move config) } {
+                    std.test.assert_eq(what, told([try http.Client.execute(req), http.Client.execute_all([req], 0)[0].clone()]), ["timeout ${http.TimeoutPhase.Total}" for _ in 0..2])
+                }
+            }?
+        }
+    }
+}
+
+test "a good answer does not wait for the floods in its batch" {
+    provide { Machine } {
+        let limits: http.ClientTimeout = .{ connect_ms: 3000, headers_ms: 3000, ..OFF }
+        // The floods are under way by the time that this one answers.
+        with_loopback([[.Take, .Rest(300), reply("hi"), .Drain]]) { good =>
+            with_loopback([script.clone() for (_, proxied, script) in floods() if !proxied]) { servers =>
+                // Both of its connections get one, in whichever order.
+                with_loopback([script.clone() for (_, proxied, script) in floods() if proxied]) { proxy =>
+                    let (tunnelled, config) = into_flood(proxy, true)
+                    let (direct, _) = into_flood(servers, false)
+                    let reqs = [http.ClientRequest.get(url).with_timeout(limits) for url in [tunnelled.clone(), direct.clone(), good.url("/"), direct, tunnelled]]
+                    provide { ClientWith(move config) } {
+                        let began = std.sync.wait_clock_ns()
+                        let got = told(http.Client.execute_all(reqs, 0))
+                        std.test.assert_eq("$got after ${ms_since(began)} ms", got[2] == "hi" && ms_since(began) < 5000, true)
+                    }
+                }?
+            }?
+        }?
+    }
+}

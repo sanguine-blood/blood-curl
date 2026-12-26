@@ -1,0 +1,262 @@
+/// Requests to the servers of `server.py`, with a line of output for each. `scripts/tls-test.sh` builds and runs this.
+namespace tls_check
+
+pub fn main() -> u8 {
+    provide { curl.System, std.sys.ProcSys } {
+        // Whoever started us may have had this signal ignored, which would hide a write that raises it.
+        let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_DFL)
+        let args = std.os.args()
+        let ports = std.sys.Fs.read_text("${args[0]}/ports") ?? ""
+        let s = Setup { dir: args[0].clone(), ports: [(l.split(" ")[0].clone(), l.split(" ")[1].clone()) for l in ports.lines() if l.contains(" ")] }
+        let failures = match args.get(1) ?? "" {
+            "system" => check_system(s)
+            "narrow" => check_narrow(s)
+            "nap" => check_nap(s)
+            "lookup" => check_lookup(s)
+            "old" => check_old(s)
+            "late" => check_late(s)
+            "blunt" => check_ends(s, true)
+            "secrets" => check_secrets(s)
+            _ => check_descriptors(s) + check_cases(s) + check_http2(s) + check_repeats(s) + check_ends(s, curl.version().contains("LibreSSL")) + check_tickets(s) + check_drops(s) + check_pipes(s)
+        }
+        if failures == 0 { 0 } else { 1 }
+    }
+}
+
+/// Prints how a check went. 1 if it failed.
+priv fn verdict(what: str, got: str, want: str) -> u64 needs { std.sys.Stdio } {
+    let right = got.contains(want)
+    say(if right { "ok    $what" } else { "FAIL  $what: wanted '$want' in '$got'" })
+    if right { 0 } else { 1 }
+}
+
+/// Exact-match verdict so numbers like `17` cannot match `7`.
+priv fn verdict_eq(what: str, got: str, want: str) -> u64 needs { std.sys.Stdio } {
+    let right = got == want
+    say(if right { "ok    $what" } else { "FAIL  $what: wanted '$want', got '$got'" })
+    if right { 0 } else { 1 }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// How a GET or an order went.
+priv fn ask(move req: http.ClientRequest) -> str needs { http.Client } { answer(try http.Client.execute((move req).with_timeout(http.ClientTimeout { total_ms: 10_000 }))) }
+
+/// The status and body, or what went wrong.
+priv fn answer(a: Result<http.ClientResponse, http.ClientError>) -> str {
+    match a {
+        .Ok(r) => "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+        .Err(.Request { kind, .. }) => "$kind"
+        .Err(.Response { kind, .. }) => "$kind"
+    }
+}
+
+/// `body` tells a server of HTTP/2 what to do.
+priv fn order(url: str, body: str) -> http.ClientRequest { http.ClientRequest.post(url).with_text_body(body) }
+
+/// The README names both numbers.
+priv fn check_descriptors(s: Setup) -> u64 needs { curl.Native, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    provide { curl.ClientWith(s.config()) } {
+        // Whatever the runtime needs once and for all.
+        let _ = http.Client.execute_all([order(s.at("any"), "first")], 1)
+        let before = descriptors()
+        let over = std.sync.Mutex.new(false)
+        defer std.sync.Mutex.into_inner(move over)
+        let (got, peak) = scope {
+            let watcher = fork { most_descriptors(over, before) }
+            let got = http.Client.execute_all([order(s.at("any"), "later") for _ in 0..20], 20)
+            over.with { mut o => o = true }
+            (got, std.tasks.Task.join_ok(move watcher))
+        }
+        let answered = [answer(a) for a in got if a is .Ok(_)].len()
+        // Allow up to 4 descriptors of fixed engine overhead (kqueue/epoll + curl wakeup socketpair) on top of 3 per batch connection.
+        let failures = few_descriptors("a connection of a batch", answered, peak.saturating_sub(before), 20 * 3 + 4)
+        let open = Vec.new_linear<http.OpenedResponse>()
+        for _ in 0..20 {
+            if (try http.Client.open(http.ClientRequest.get(s.at("any")))) is .Ok(r) { open.push_linear(move r) }
+        }
+        let after = descriptors()
+        failures += few_descriptors("an open response", open.len(), after.saturating_sub(before), 20 * 5)
+        open.drain_with { move r => http.OpenedResponse.close_quiet(move r) }
+        failures
+    }
+}
+
+/// The most descriptors that this process has open at a time until it is `over`.
+priv fn most_descriptors(over: std.sync.Mutex<bool>, start: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let peak = start
+    while !over.with({ mut o => o }) {
+        peak = std.num.max(peak, descriptors())
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    peak
+}
+
+/// Whether 20 of `what` took between them at least 20 and at most `ceiling` descriptors.
+priv fn few_descriptors(what: str, n: u64, taken: u64, ceiling: u64) -> u64 needs { std.sys.Stdio } {
+    verdict_eq("$what takes few descriptors", if n == 20 && taken >= 20 && taken <= ceiling { "ok" } else { "$n with $taken (max $ceiling)" }, "ok")
+}
+
+priv fn check_cases(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    let failures: u64 = 0
+    if !s.has("only-1.1") { say("skip  TLS 1.1 is refused: found no way to serve it here") }
+    for c in cases(s) {
+        provide { curl.ClientWith(c.config.clone()) } { failures += verdict(c.what, ask(http.ClientRequest.get(c.url)), c.want) }
+    }
+    // The CONNECT that comes first does not count as the request, which must not go out twice.
+    provide { curl.ClientWith(s.proxy("http", "proxy")) } { failures += verdict("a POST through a proxy", ask(order(s.behind_proxy("any"), "x")), "200 x") }
+    provide { curl.ClientWith(s.config()) } {
+        let odd = ask(http.ClientRequest.get(s.at("odd")))
+        failures += verdict("a certificate with an escape sequence for a name", odd.replace("\u{1b}", "ESC"), "HostnameMismatch, detail: SSL: certificate subject name 'odd[2Jname'")
+        // The server answers none of them until it has them all.
+        failures += verdict("a batch does not wait for its first answer if the server has no HTTP/2", echoes(s.at("any"), .Post, ["gather 8 number $i" for i in 0u64..8]), "same")
+        failures += verdict("nor for later ones if the server closes each connection", echoes(s.at("any"), .Post, ["gather 2 number $i" for i in 0u64..20], 2), "same")
+        let _ = ask(http.ClientRequest.get(s.at("only-1.2")))
+        failures += verdict("a TLS connection is used again", ask(http.ClientRequest.get(s.at("only-1.2"))), "request 2 ")
+    }
+    provide { curl.ClientWith(curl.Config { min_tls: .Tls13, ..s.config() }) } {
+        let req = http.ClientRequest.get(s.at("any"))
+        req.headers.set("Connection", "close") ?? ()
+        failures += verdict("min_tls 1.3 with Connection: close", ask(req), "200 TLSv1.3")
+    }
+    failures
+}
+
+/// Whether this libcurl was built with HTTP/2.
+priv fn has_http2() -> bool needs { curl.Native } { curl.version().contains("nghttp2") }
+
+priv fn check_http2(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    if !has_http2() {
+        say("skip  HTTP/2: this libcurl was built without it")
+        return 0
+    }
+    let url = s.at("http2")
+    let failures: u64 = 0
+    provide { curl.ClientWith(s.config()) } {
+        failures += verdict("HTTP/2 where the server offers it", ask(http.ClientRequest.get(url)), "TLSv1.3 h2 connection")
+        failures += verdict("an HTTP/2 connection is used again", ask(http.ClientRequest.get(url)), "request 2")
+        failures += verdict("trailers over HTTP/2", ask(order(url, "trailer")), "200 body")
+        // libcurl 7.88 forgets the head if it reads the end along with it, and has no request wait for a connection that is still being made.
+        let odd_release = curl.version().starts_with("libcurl/7.88")
+        failures += verdict("a stream that the server breaks off", ask(order(url, "break off")), if odd_release { "INTERNAL_ERROR" } else { "BodyRead" })
+        let broke = read_some(order(url, "break off"), 1, 100) ?? "err"
+        if !odd_release { failures += verdict_eq("reading before stream break succeeds", broke, "200") }
+        failures += verdict("a connection with such a stream is not used again", ask(http.ClientRequest.get(url)), "request 1 ")
+        // The server answers none of them until it has them all on one connection.
+        failures += verdict("a batch shares an HTTP/2 connection", echoes(url, .Post, ["gather 8 number $i" for i in 0u64..8]), "same")
+        failures += verdict("a batch of more than an HTTP/2 connection carries at a time", echoes(url, .Post, ["number $i" for i in 0u64..300]), "same")
+        let reports = [answer(a).split(" request ")[0].clone() for a in http.Client.execute_all([http.ClientRequest.get(url) for _ in 0..300], 0)]
+        let used: Vec<str> = []
+        for r in reports { if !used.contains(r) { used.push(r.clone()) } }
+        let all_h2 = reports.all { r => r.starts_with("200 TLSv1.3 h2 connection ") }
+        failures += verdict_eq("such a batch opens few connections", if all_h2 && (used.len() < 10 || odd_release) { "few" } else { "$used" }, "few")
+        failures += verdict("a request with `Connection: close` has an HTTP/2 connection to itself", apart(url), "apart")
+        // The third is sent when the first has failed, and the second gets no answer until the third is there on the same connection.
+        for (what, first, want) in [
+            ("runs out of time", order(url, "never").with_timeout(http.ClientTimeout { headers_ms: 300 }), "TimeoutPhase.Header"),
+            ("gets too much", order(url, std.text.repeat("much ", 100_000)).with_max_response_bytes(10), "BodyTooLarge"),
+        ] {
+            let got = [answer(a) for a in http.Client.execute_all([first.clone(), order(url, "gather 2 a"), order(url, "gather 2 b")], 2)]
+            failures += verdict("a request that $what leaves its HTTP/2 connection to the others", if got[1] == "200 gather 2 a" && got[2] == "200 gather 2 b" { got[0].clone() } else { "$got" }, want)
+        }
+        // They have far more around them than in them, and must not pass for a flood.
+        let crumbs = "200 ${std.text.repeat("x", 3000)}"
+        let got = "whole"
+        for a in http.Client.execute_all([http.ClientRequest.get(s.at("crumbs")) for _ in 0..100], 0) {
+            let one = answer(a)
+            if one != crumbs { got = move one }
+        }
+        failures += verdict("answers that come byte by byte", got, "whole")
+        let big = std.text.repeat("0123456789", 300_000)
+        failures += verdict("large bodies over HTTP/2, both ways", compared(ask(order(url, big)), "200 $big"), "same")
+        failures += verdict("a slow reader over HTTP/2", compared(slowly(url, big) ?? "", big), "same")
+    }
+    provide { curl.ClientWith(curl.Config { http_version: .Http1, ..s.config() }) } {
+        failures += verdict("http_version Http1", ask(http.ClientRequest.get(url)), "TLSv1.3 http/1.1 connection")
+    }
+    failures
+}
+
+/// `same` if `got` is `want`, both of which can be long, and otherwise how it begins and how long it is.
+priv fn compared(got: str, want: str) -> str { if got == want { "same" } else { "${got.len()} bytes in place of ${want.len()}: ${got[0..got.floor_char_boundary(300)]}" } }
+
+/// `same` if a batch with these orders brings each of them back.
+priv fn echoes(url: str, method: http.Method, orders: Vec<str>, most: u64 = 0) -> str needs { http.Client } {
+    let answers = http.Client.execute_all([http.ClientRequest.new(method, url).with_text_body(o) for o in orders], most)
+    let got = [if a is .Ok(r) { std.text.from_utf8_lossy(r.body.view_of()) } else { "" } for a in answers]
+    if got == orders { "same" } else { "different" }
+}
+
+/// `apart` if the first of eight requests, which has the header `Connection: close`, got a connection to itself and the others share one.
+priv fn apart(url: str) -> str needs { http.Client } {
+    let reqs = [http.ClientRequest.get(url) for _ in 0..8]
+    reqs[0].headers.set("Connection", "close") ?? ()
+    let got = [answer(a) for a in http.Client.execute_all(reqs, 0)]
+    // Such as `200 TLSv1.3 h2 connection 7 request 1`. The server would say something else if the header had reached it.
+    let on = [g.split(" request ")[0].clone() for g in got]
+    if on.all({ c => c.starts_with("200 TLSv1.3 h2 connection ") }) && on[1..8].all({ c => c == on[1] }) && on[0] != on[1] { "apart" } else { "$got" }
+}
+
+/// The echo of `body`, read in many small steps.
+priv fn slowly(url: str, body: str) -> str needs { http.Client } fails { http.ClientError } {
+    let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(order(url, body))?)
+    defer http.Client.close_body_quiet(move handle)
+    let all: Vec<u8> = []
+    loop {
+        let chunk = http.Client.read_body(mut handle, 1000)?
+        all.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// A write that raises `SIGPIPE` would end this program here.
+priv fn check_drops(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    let big: Vec<u8> = Vec.filled(5_000_000, 7u8)
+    let failures: u64 = 0
+    provide { curl.ClientWith(s.config()) } {
+        for (what, url) in [("HTTP", s.url("http", "127.0.0.1", "drop")), ("TLS 1.2", s.at("drop-1.2")), ("TLS 1.3", s.at("drop-1.3"))] {
+            let failed: u64 = 0
+            for _ in 0..12 {
+                if (try http.Client.execute(http.ClientRequest.post(url).with_bytes_body(big.clone()))) is .Err { failed += 1 }
+            }
+            failures += verdict("a server that hangs up on a large upload, $what", "$failed of 12 failed", "12 of 12")
+        }
+    }
+    failures
+}
+
+/// Runs with `nap.c` loaded. The limits on time must not notice.
+priv fn check_nap(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    provide { curl.ClientWith(s.config()) } {
+        let _ = ask(http.ClientRequest.get(s.at("any")))
+        verdict("a connection from before the computer slept is not used", ask(http.ClientRequest.get(s.at("any"))), "request 1")
+    }
+}
+
+/// Runs with `old.c` loaded. A program can have been built with a newer libcurl than it finds when it runs.
+priv fn check_old(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    provide { curl.ClientWith(s.config()) } { verdict("a libcurl that is too old", ask(http.ClientRequest.get(s.at("any"))), "libcurl 7.79.1 is too old, 7.80.0 or newer is needed") }
+}
+
+/// Runs with `system.c` loaded, which makes the system vouch for certificates that `ca_file` does not cover.
+priv fn check_system(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    let failures: u64 = 0
+    let cases: Vec<(str, str, curl.Config, str)> = [("a stranger's certificate", s.at("stranger"), s.config(), "UnknownCa"), ("a TLS proxy", s.behind_proxy("any"), s.proxy("https", "tls-proxy-stranger"), "UnknownCa")]
+    if curl.version().contains("LibreSSL") {
+        // Apple's library asks about these as well.
+        cases.push(("a self-signed certificate", s.at("self-signed"), s.config(), "UnknownCa"))
+        cases.push(("an expired certificate", s.at("expired"), s.config(), "Expired"))
+    }
+    for (what, url, own, want) in cases {
+        let what = "ca_file in place of the system's word, $what"
+        let trusted = false
+        provide { curl.ClientWith(curl.Config { ca_file: .None, ..own.clone() }) } { trusted = ask(http.ClientRequest.get(url)).starts_with("200") }
+        if !trusted {
+            say("skip  $what: found no way to have the system vouch for it")
+            continue
+        }
+        provide { curl.ClientWith(own.clone()) } { failures += verdict(what, ask(http.ClientRequest.get(url)), want) }
+    }
+    failures
+}

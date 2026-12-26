@@ -1,0 +1,73 @@
+/// Connections that end before their time.
+namespace tls_check
+
+/// An answer without a length goes on until its connection ends, which anybody on the way can bring about. Only what TLS itself says is the word of the server. `torn` is whether the TLS library relies on `bc_tls_part` (`RECEIVED_SHUTDOWN`) rather than OpenSSL 3's native unexpected-EOF error.
+priv fn check_ends(s: Setup, torn: bool) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    let failures: u64 = 0
+    let cut_want = if torn { "without a word from the other side of TLS" } else { "BodyRead" }
+    provide { curl.ClientWith(s.config()) } {
+        for server in ["raw-1.2", "raw-1.3"] {
+            let whole = order(s.at(server), "HTTP/1.1 200 OK\r\n\r\nsaid politely")
+            let half = order(s.at(server), "HTTP/1.1 200 OK\r\n\r\nthe first ha")
+            let got = [answer(a) for a in http.Client.execute_all([whole.clone(), half.clone()], 0)]
+            for (where, whole, half) in [("", ask(whole), ask(half)), (", in a batch", got[0].clone(), got[1].clone())] {
+                failures += verdict_eq("an answer that goes on until the server says goodbye, $server$where", whole, "200 said politely")
+                failures += verdict("an answer that someone cut short, $server$where", half, cut_want)
+            }
+            // An HTTP/1.1 server pretending to be HTTP/2 is refused outright as malformed.
+            let spoof = order(s.at(server), "HTTP/2 200\r\n\r\nsaid politely")
+            failures += verdict("a spoofed HTTP/2 status line over HTTP/1.1, $server", ask(spoof), "Malformed")
+        }
+    }
+    failures
+}
+
+/// A server may send as many tickets as it likes. A client that takes in all of them would never get to its other connections.
+priv fn check_tickets(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    if curl.version().contains("LibreSSL") {
+        say("skip  a flood after the request: OpenSSL sends no tickets to LibreSSL")
+        return 0
+    }
+    provide { curl.ClientWith(s.config()) } {
+        verdict("an answer after a few tickets", ask(http.ClientRequest.get(s.at("few-tickets"))), "200 hi") + verdict("a flood of tickets", ask(order(s.at("many-tickets"), "x")), "kept sending")
+    }
+}
+
+/// A write that raises `SIGPIPE` would end this program here. Older releases of libcurl leave some to the TLS library, such as the goodbye on an idle connection.
+priv fn check_pipes(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    let failures: u64 = 0
+    for server in ["only-1.2", "any"] {
+        let got = ""
+        provide { curl.ClientWith(s.config()) } {
+            got = ask(order(s.at(server), "then give up"))
+            // Not on the same connection, and the server has given up the other one by the time that it answers.
+            let _ = ask(order(s.url("http", "127.0.0.1", "plain"), "after that"))
+        }
+        failures += verdict("a client that ends after a server gave up its connection, $server", got, "200 then give up")
+    }
+    failures
+}
+
+/// Runs with `late.c` loaded. By the time that an old connection turns out to be dead, the request has run out of time. Without TLS, a new one is connected fast enough for the request to go out before anybody looks at the time again.
+priv fn check_late(s: Setup) -> u64 needs { curl.Native, std.sys.Poll, std.sys.Stdio } {
+    if curl.version().contains("LibreSSL") {
+        say("skip  no second try after the limit on the total: on macOS the request does not go out in time either way")
+        return 0
+    }
+    let failures: u64 = 0
+    let url = s.url("http", "127.0.0.1", "plain")
+    provide { curl.ClientWith(s.config()) } {
+        for batch in [false, true] {
+            let body = "leave silently, too late $batch"
+            let hasty = http.ClientRequest.put(url).with_text_body(body).with_timeout(http.ClientTimeout { total_ms: 200 })
+            let got = if batch {
+                answer(http.Client.execute_all([order(url, "first"), hasty], 1)[1])
+            } else {
+                let _ = ask(order(url, "first"))
+                answer(try http.Client.execute(hasty))
+            }
+            failures += verdict_eq("no second try after the limit on the total${if batch { ", in a batch" } else { "" }}", "$got, seen ${ask(order(url, "count $body"))}", "RequestError.Timeout { phase: TimeoutPhase.Total }, seen 200 1")
+        }
+    }
+    failures
+}

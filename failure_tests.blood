@@ -1,0 +1,261 @@
+/// Which error a broken server leads to.
+namespace curl
+
+/// The kind of `e` in a few words, without any detail that libcurl worded.
+priv fn kind_of(e: http.ClientError) -> str {
+    match e {
+        .Request { kind: .Tls { kind, .. }, .. } => "tls $kind"
+        .Request { kind: .Dns { host, .. }, .. } => "dns $host"
+        .Request { kind: .Connect { .. }, .. } => "connect"
+        .Request { kind: .Transport { .. }, .. } => "transport"
+        .Request { kind: .BodyRead { .. }, .. } => "body"
+        .Request { kind: .Timeout { phase }, .. } => "timeout $phase"
+        .Request { kind, .. } => "$kind"
+        .Response { kind: .Malformed { .. }, status, .. } => "malformed $status"
+        .Response { kind: .BodyTooLarge { .. }, status, .. } => "too large $status"
+        .Response { kind, status, .. } => "$kind $status"
+    }
+}
+
+/// What a request to a server that plays `script` comes to.
+priv fn outcome(script: Vec<Act>, scheme: str) -> str needs { http.Client, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_loopback([script.clone()]) { lb =>
+        if (try http.Client.get("$scheme://127.0.0.1:${lb.port}/")) is .Err(e) { kind_of(e) } else { "ok" }
+    }?
+}
+
+test "a connection that ends before the head is a transport failure" {
+    provide { Machine, ClientWith(local()) } {
+        let scripts: Vec<Vec<Act>> = [
+            [.Take],
+            [],
+            [.Notice],
+            [.Take, send("HTTP/1.1 20")],
+            [.Take, send("HTTP/1.1 200 OK\r\nX: 1\r\n")],
+            [.Take, send("HTTP/1.1 200 OK\r\nX: 1\r\nY")],
+        ]
+        for i in 0..scripts.len() { std.test.assert_eq("script $i", outcome(scripts[i], "http")?, "transport") }
+    }
+}
+
+test "an answer that is not HTTP is malformed" {
+    provide { Machine, ClientWith(local()) } {
+        let heads: Vec<str> = [
+            "garbage\r\n\r\n",
+            "HTTP/1.1 abc OK\r\n\r\n",
+            "HTTP/1.1 99 OK\r\n\r\n",
+            "HTTP/1.1 2000 OK\r\n\r\n",
+            "HTTP/3.7 200 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nno colon\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n: no name\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nbad name: x\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n folded onto nothing\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n \r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\r\nhi",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\rX: 1\r\n\r\nhi",
+            "HTTP/1.1 200 OK\r\nX: \u{1}\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+        ]
+        for head in heads { std.test.assert_eq(head, outcome([.Take, send(head)], "http")?, "malformed 0") }
+    }
+}
+
+test "a head ends at an empty line and at nothing that looks like one" {
+    // Releases of libcurl differ in what they let through, and what comes after the end is not looked at.
+    for line in [" ", "\t", "\r", "\r "] {
+        match try head_parse(std.bytes.of_str("HTTP/1.1 200 OK\r\n$line\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"), .Get) {
+            .Ok(head) => {
+                let Head { headers, .. } = move head
+                headers_wipe(mut headers)
+                assert false
+            }
+            .Err(f) => assert f is .Malformed { .. }
+        }
+    }
+    for incomplete in ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r"] {
+        match try head_parse(std.bytes.of_str(incomplete), .Get) {
+            .Ok(head) => {
+                let Head { headers, .. } = move head
+                headers_wipe(mut headers)
+                assert false
+            }
+            .Err(f) => assert f is .Malformed { .. }
+        }
+    }
+}
+
+test "a status line has a version we know and three digits" {
+    let lines: Vec<(str, Option<u16>)> = [
+        ("HTTP/1.1 200 OK\r", .Some(200)),
+        ("HTTP/1.0 404\r", .Some(404)),
+        ("HTTP/1.1 599", .Some(599)),
+        ("HTTP/2 204 \r", .None),
+        ("", .None),
+        ("HTTP/1.1", .None),
+        ("HTTP/1.1 20", .None),
+        ("HTTP/1.1  200 OK", .None),
+        ("HTTP/1.1 2000 OK", .None),
+        ("HTTP/1.1 2x0 OK", .None),
+        ("HTTP/1.2 200 OK", .None),
+        ("HTTP/3 200 OK", .None),
+        ("ICY 200 OK", .None),
+    ]
+    for (line, status) in lines { std.test.assert_eq(line, head_status(std.bytes.of_str(line), false), status) }
+    std.test.assert_eq("h2 ok", head_status(b"HTTP/2 204 \r", true), .Some(204))
+    std.test.assert_eq("h2 reason rejected", head_status(b"HTTP/2 200 OK\r", true), .None)
+    std.test.assert_eq("h1 rejected on h2", head_status(b"HTTP/1.1 200 OK\r", true), .None)
+}
+
+test "a head may be 256 KiB and no larger" {
+    provide { Machine, ClientWith(local()) } {
+        let line = "X: ${std.text.repeat("a", 995)}\r\n"
+        assert line.len() == 1000
+        let fits = "HTTP/1.1 200 OK\r\n${std.text.repeat(line, 262)}Content-Length: 0\r\n\r\n"
+        assert outcome([.Take, send(fits), .Drain], "http")? == "ok"
+        let over = "HTTP/1.1 200 OK\r\n${std.text.repeat(line, 263)}Content-Length: 0\r\n\r\n"
+        assert outcome([.Take, send(over), .Drain], "http")? == "malformed 0"
+        // Interim heads count, or a server could go on with them for ever.
+        assert outcome([.Take, .Flood(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))], "http")? == "malformed 0"
+        // libcurl has a limit of its own for a single line.
+        let long = "HTTP/1.1 200 OK\r\nX: ${std.text.repeat("a", 150_000)}\r\nContent-Length: 0\r\n\r\n"
+        assert outcome([.Take, send(long), .Drain], "http")? == "malformed 0"
+    }
+    // libcurl 7.80 reports that limit as a lack of memory.
+    let u = http.parse_url("http://a/")?
+    for (sent, kind) in [(1u8, "malformed 0"), (0, "transport")] {
+        assert kind_of(failure_error(failure_of(Progress { code: 27, sent, done: 1 }, "Out of memory", u), .Get, "")) == kind
+    }
+}
+
+test "a body that ends early is a failed read, never the end" {
+    provide { Machine, ClientWith(local()) } {
+        let answers: Vec<str> = [
+            "Content-Length: 5\r\n\r\n",
+            "Content-Length: 5\r\n\r\nab",
+            "Transfer-Encoding: chunked\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\nab",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n",
+        ]
+        for a in answers { std.test.assert_eq(a, outcome([.Take, send("HTTP/1.1 200 OK\r\n$a")], "http")?, "body") }
+    }
+}
+
+test "a body with broken chunks or trailers is malformed" {
+    provide { Machine, ClientWith(local()) } {
+        let chunks = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"
+        assert outcome([.Take, send("${chunks}zz\r\n")], "http")? == "malformed 200"
+        // The caller of a batch gets to see the headers only here.
+        with_loopback([[.Take, send("${chunks}zz\r\n")]]) { lb =>
+            assert http.Client.execute_all([http.ClientRequest.get(lb.url("/"))], 0)[0] is .Err(.Response { status, headers, .. }) && status == 200 && headers.get("Transfer-Encoding") == .Some("chunked")
+        }?
+        // Trailers share the limit on the head.
+        assert outcome([.Take, send("${chunks}0\r\n${std.text.repeat("X: ${std.text.repeat("y", 95)}\r\n", 3000)}\r\n")], "http")? == "malformed 200"
+    }
+    // What newer releases of libcurl say to a trailer without a colon. Older ones let it pass.
+    let u = http.parse_url("http://a/")?
+    assert kind_of(failure_error(failure_of(Progress { code: 43, sent: 1, head: 1, done: 1 }, "Invalid response header", u), .Get, "")) == "malformed 0"
+}
+
+test "a scheme that libcurl lacks is no TLS, and an encoding that it cannot undo is a malformed answer" {
+    let u = http.parse_url("https://a.test/")?
+    assert failure_of(Progress { code: 1, done: 1 }, "Protocol \"https\" not supported", u) is .Request(.Tls { kind: .Disabled, .. })
+    for code in [1i32, 61] { std.test.assert_eq("$code", kind_of(failure_error(failure_of(Progress { code, sent: 1, done: 1 }, "x", u), .Get, "")), "malformed 0") }
+}
+
+test "a transfer coding other than chunked ends the answer before its body" {
+    // A million zeros, compressed twice.
+    let bomb = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x93\xef\xe6\x60\x00\x01\xa6\xff\x6f\x0f\x32\x32\x02\x19\x4d\x0a\xff\xd7\xe7\x79\x38\x30\x32\x8c\x82\x51\x30\x0a\x86\x3c\x58\xcf\x36\xef\x74\xa5\x90\x83\x13\x3f\x03\x00\x83\xa5\xe0\x0c\xeb\x03\x00\x00"
+    provide { Machine } {
+        for coding in ["gzip, gzip, chunked", "gzip", "identity", "chunked, chunked", ""] {
+            with_loopback([[.Take, send("HTTP/1.1 200 OK\r\nTransfer-Encoding: $coding\r\n\r\n3c\r\n"), .Send(bomb.to_vec()), send("\r\n0\r\n\r\n"), .Drain]]) { lb =>
+                let req = http.ClientRequest.get(lb.url("/"))
+                let e = engine_open()?
+                defer engine_close(move e)
+                let f = flight_new(req, request_check(req, local())?, local(), .None, .None)?
+                defer flight_close(move f)
+                transfer_start(mut f.transfer, mut e)?
+                run_out(mut e, f.transfer)?
+                let p = transfer_look(f.transfer)
+                std.test.assert_eq(coding, (kind_of(failure_error(flight_failure(f, p, local()), .Get, "")), p.peak), ("malformed 0", 0))
+            }?
+        }
+    }
+}
+
+test "what comes from outside is cleaned and cut before an error repeats it" {
+    assert outside("a\u{1b}]0;x\u{7}\r\nb\u{9b}2J\u{7f}c é") == "a]0;xb2Jc é"
+    // Line breaks, changes of direction and what does not show.
+    for n in [0xadu32, 0x34f, 0x115f, 0x17b4, 0x180e, 0x3164, 0xfe0f, 0xffa0, 0xfff9, 0x1d173, 0xe0041, 0xe0100] {
+        let text = std.text.with_capacity(8)
+        text.push_char(std.text.Char(n))
+        std.test.assert_eq("$n", outside("a${text}b"), "ab")
+    }
+    assert outside("a\u{2028}b\u{2029}c\u{202e}d\u{202c}e\u{2066}f\u{2069}g\u{200b}h\u{200f}i\u{61c}j\u{2060}k\u{feff}l‐—…") == "abcdefghijkl‐—…"
+    let long = outside(std.text.repeat("é", 1000))
+    assert long.len() == 304 && long.ends_with("é ...")
+    provide { Machine, ClientWith(local()) } {
+        for name in ["X\u{1b}[2J", "X ${std.text.repeat("a", 90_000)}"] {
+            with_loopback([[.Take, send("HTTP/1.1 200 OK\r\n$name: 1\r\nContent-Length: 0\r\n\r\n"), .Drain]]) { lb =>
+                let shown = if (try http.Client.get(lb.url("/"))) is .Err(e) { std.text.show(e) } else { "" }
+                assert shown.contains("X") && !shown.contains("\u{1b}") && shown.len() < 1000
+            }?
+        }
+    }
+    // nghttp2 quotes the header it objects to, and an invalid HTTP/2 header or trailer is malformed rather than retryable.
+    let said = "Invalid HTTP header field was received: frame type: 1, stream: 1, name: [Set-Cookie], value: [hunter2]"
+    for head in [0u8, 1] {
+        let e = failure_error(failure_of(Progress { code: 92, sent: 1, head, done: 1 }, said, http.parse_url("https://a.test/")?), .Get, "")
+        std.test.assert_eq("nghttp2 head=$head", (kind_of(e), std.text.show(e).contains("invalid header"), !std.text.show(e).contains("hunter2")), ("malformed 0", true, true))
+    }
+    // An oversized single trailer line is malformed, while a real OOM stays a body read failure.
+    let u = http.parse_url("http://a.test/")?
+    for (code, fault, want) in [(100i32, 0u8, "malformed 0"), (27, 0, "malformed 0"), (27, FAULT_MEMORY, "body"), (23, FAULT_MEMORY, "body")] {
+        std.test.assert_eq("trailer $code/$fault", kind_of(failure_error(failure_of(Progress { code, fault, sent: 1, head: 1, done: 1 }, "x", u), .Get, "")), want)
+    }
+    std.test.assert_eq("oom before head", kind_of(failure_error(failure_of(Progress { code: 23, fault: FAULT_MEMORY, sent: 1, done: 1 }, "x", u), .Get, "")), "transport")
+    // CURLE_BAD_FUNCTION_ARGUMENT after sending is a malformed response header, not a TLS client key failure.
+    std.test.assert_eq("code 43 after sent", kind_of(failure_error(failure_of(Progress { code: 43, sent: 1, done: 1 }, "Invalid response header", u), .Get, "")), "malformed 0")
+}
+
+test "an HTTP/1.1 server cannot spoof an HTTP/2 status line" {
+    provide { Machine, ClientWith(local()) } {
+        std.test.assert_eq("spoofed h2", outcome([.Take, send("HTTP/2 200\r\nContent-Length: 2\r\n\r\nhi")], "http")?, "malformed 0")
+    }
+}
+
+test "a reset in the body fails that read and every later one" {
+    provide { Machine, ClientWith(local()) } {
+        with_loopback([[.TakeHead, send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"), .Hold]]) { lb =>
+            let (_, _, handle) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.post(lb.url("/")).with_text_body("unread"))?)
+            defer http.Client.close_body_quiet(move handle)
+            assert http.Client.read_body(mut handle, 100)?.data == b"ab"
+            lb.release()
+            for _ in 0..2 { assert read_error(mut handle) is .Some(.BodyRead { .. }) }
+        }?
+    }
+}
+
+test "a server that cannot be reached is a failed connect" {
+    provide { Machine, ClientWith(local()) } {
+        // Nothing listens on the port of a server that has stopped.
+        let port = with_loopback([]) { lb => lb.port }?
+        for host in ["127.0.0.1", "localhost"] {
+            assert (try http.Client.get("http://$host:$port/")) is .Err(e) && kind_of(e) == "connect"
+        }
+    }
+}
+
+test "a name that does not resolve is a DNS failure" {
+    provide { Machine } {
+        // A label this long is refused before it gets here, but it is the one kind of name that no resolver asks the network about.
+        let u = http.Url { scheme: .Http, host: "${std.text.repeat("a", 64)}.test", port: 80, target: "/" }
+        match try start(u) {
+            .Ok(x) => {
+                exchange_close(move x)
+                assert false
+            }
+            .Err(f) => std.test.assert_eq("kind", kind_of(failure_error(f, .Get, "")), "dns ${u.host}")
+        }
+    }
+}

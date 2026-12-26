@@ -1,0 +1,24 @@
+namespace curl
+
+test "the default configuration is the strict one" {
+    let c = Config.default()
+    assert !c.allow_http && !c.allow_private_ips
+    assert c.proxy == Proxy.none() && c.ca_file is .None && c.identity is .None
+    assert c.min_tls is .Tls12 && c.http_version is .Auto
+    assert c.user_agent == USER_AGENT && c.max_idle == 16
+}
+
+test "showing a configuration keeps proxy credentials out" {
+    let c = Config { proxy: Proxy { https: .Some("http://alice:hunter2@proxy.test:3128") } }
+    let shown = std.text.show(c)
+    assert !shown.contains("hunter2") && !shown.contains("alice") && shown.contains(USER_AGENT)
+    assert std.text.show(Proxy.none()) == "Proxy.none"
+    let bypass_only = Proxy.none().with_bypass(["a.test"])
+    assert bypass_only != Proxy.none() && std.text.show(bypass_only) != "Proxy.none"
+}
+
+test "one bundle is all that a program needs" {
+    provide { Host, http.Client.Redirects(http.RedirectConfig {}) } { assert refusal(http.ClientRequest.get("http://127.0.0.1:1/")) == .Some(.Insecure) }
+    let config = Config { allow_http: true, allow_private_ips: true }
+    provide { System, ClientWith(config) } { assert refusal(http.ClientRequest.get("http://127.0.0.1:1/")) is .Some(.Connect { .. }) }
+}

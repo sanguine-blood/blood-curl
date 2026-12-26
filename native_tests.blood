@@ -1,0 +1,5 @@
+namespace curl
+
+test "version names libcurl" {
+    provide { Native } { assert version().starts_with("libcurl/") }
+}
