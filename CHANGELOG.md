@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- The workspace and its Blood dependencies now use Blood 0.0.23.
+
+### Fixed
+
+- Both fetch examples report why a connection failed on Blood 0.0.23 without printing the request URL.
+
 ## 0.1.0 - 2026-12-24
 
 Tested with Blood 0.0.22.

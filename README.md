@@ -8,6 +8,8 @@ It runs on macOS and Linux and needs libcurl 7.80.0 or newer, built on OpenSSL o
 
 Copy the dependencies and the grants to your `package.blood` and run `blood pkg lock`. In a workspace the grants belong in `workspace.blood`.
 
+Until the `v0.1.0` tag is available, use `github:sanguine-blood/blood-curl@cf63beda2bd2f9f647e790ea4406206c3fe651c6` for the `curl` URL below. That commit contains version 0.1.0.
+
 ```blood
 Package {
     name: "fetch"
@@ -30,16 +32,27 @@ Package {
 /// Prints the page at a URL.
 namespace fetch
 
-pub fn main() fails { http.ClientError, std.sys.IoError } {
+pub fn main() -> u8 {
     provide { curl.Host } {
-        print_page(std.os.args().get(0) ?? "https://example.com/")?
+        print_page(std.os.args().get(0) ?? "https://example.com/")
     }
 }
 
 /// Works with any `http.Client`.
-fn print_page(url: str) needs { http.Client, std.sys.Stdio } fails { http.ClientError, std.sys.IoError } {
-    let page = http.Client.get(url)?.filter_status_ok()?
-    std.sys.Stdio.write_out(page.text()?)?
+fn print_page(url: str) -> u8 needs { http.Client, std.sys.Stdio } {
+    let why = try {
+        let page = http.Client.get(url)?.filter_status_ok()?
+        std.sys.Stdio.write_out(page.text()?)?
+        return 0
+    } catch {
+        // The full error can include a URL with credentials.
+        http.ClientError.Request { kind: .InvalidUrl { .. }, .. } => "invalid URL"
+        http.ClientError.Request { kind, .. } => "$kind"
+        http.ClientError.Response { status, kind, .. } => "HTTP $status: $kind"
+        std.sys.IoError { .. } => "could not write the page"
+    }
+    std.sys.Stdio.eprintln(why)
+    1
 }
 ```
 
@@ -53,10 +66,10 @@ This is `examples/fetch`. In a checkout, `blood pkg fetch` gets what it depends 
 /// Prints the page at a URL by way of the proxy that the environment names, if there is one.
 namespace fetch.proxied
 
-pub fn main() needs { std.sys.Env } fails { http.ClientError, std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Env } {
     let config = curl.Config { proxy: curl.Proxy.from_env().with_bypass(["intranet.example"]) }
     provide { curl.System, curl.ClientWith(move config) } {
-        fetch.print_page(std.os.args().get(0) ?? "https://example.com/")?
+        fetch.print_page(std.os.args().get(0) ?? "https://example.com/")
     }
 }
 ```

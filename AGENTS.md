@@ -16,6 +16,8 @@ scripts/shortage-test.sh
 
 A change is finished when `scripts/gates.sh` passes. Below the verdicts it names what could not be checked on this machine. `blood check` does not lower code, so it misses what `blood test` finds. The address sanitizer looks for leaks on Linux only.
 
+After changing the toolchain in `workspace.blood`, run `blood pkg update` and check in `package.lock` with the pin. Blood 0.0.23 keeps the default store in the user cache. Run `blood check` once before `blood --frozen check` in a fresh checkout. If `http.ClientFetch` now agrees with this client on a case in `differences`, move it to the matching parity tests.
+
 `scripts/tls-test.sh` needs `openssl` and a `python3` that can serve TLS 1.3. `OPENSSL` and `PYTHON` name others than those in `PATH`.
 
 No gate has an old libcurl. On Linux, `LD_LIBRARY_PATH` runs the tests and the TLS script with another one. Build that with OpenSSL, nghttp2, `--enable-ipv6` and `--with-ca-path=/etc/ssl/certs`. In a container without IPv6, `configure` would leave it out, and two tests fail without it. Two checks of the TLS script are skipped without the directory. Before 7.81, libcurl loses a socket from its table when it runs out of memory in `singlesocket`. `scripts/shortage-test.sh` overlooks leaks from there with such a release. Only a release as old as 7.80 shows whether the guard against `SIGPIPE` in `c/engine.c` and the end of a paused transfer in `c/transfer.c` still work.

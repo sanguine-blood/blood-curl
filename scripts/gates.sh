@@ -33,12 +33,13 @@ gate_example() {
     example fetch.main https://127.0.0.1/ 'private address 127.0.0.1 for 127.0.0.1 is not allowed' &&
         https_proxy=http://127.0.0.1:1 no_proxy=intranet.example example fetch.proxied.main https://server.test/ '127.0.0.1 port 1'
 }
-example() { # MAIN URL WORDS: whether the program says WORDS when it is given URL.
-    local said
+example() { # MAIN URL WORDS: fail with WORDS on stderr without echoing the URL.
+    local said status
     blood --db "$logs/example" build "$1" -o "$logs/$1" || return
-    said=$("$logs/$1" "$2" 2>&1)
+    said=$("$logs/$1" "$2" 2>&1 >"$logs/$1.out")
+    status=$?
     echo "$said"
-    [[ $said == *"$3"* ]]
+    [[ $status == 1 && ! -s "$logs/$1.out" && $said == *"$3"* && $said != *"$2"* ]]
 }
 
 version() { sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood; }
