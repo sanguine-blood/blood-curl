@@ -30,16 +30,18 @@ gate_watch() { clang -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=thread scr
 
 # With the strict defaults the examples talk to public servers only, so this is as far as they get without a network.
 gate_example() {
+    # libcurl can name the proxy and port, or the destination followed by the proxy address.
     example fetch.main https://127.0.0.1/ 'private address 127.0.0.1 for 127.0.0.1 is not allowed' &&
-        https_proxy=http://127.0.0.1:1 no_proxy=intranet.example example fetch.proxied.main https://server.test/ '127.0.0.1 port 1'
+        https_proxy=http://127.0.0.1:1 no_proxy=intranet.example example fetch.proxied.main https://server.test/ '127.0.0.1 port 1' 'via 127.0.0.1'
 }
-example() { # MAIN URL WORDS: fail with WORDS on stderr without echoing the URL.
+example() { # MAIN URL WORDS [ALTERNATIVE]: fail with one of the messages on stderr without echoing the URL.
     local said status
     blood --db "$logs/example" build "$1" -o "$logs/$1" || return
     said=$("$logs/$1" "$2" 2>&1 >"$logs/$1.out")
     status=$?
     echo "$said"
-    [[ $status == 1 && ! -s "$logs/$1.out" && $said == *"$3"* && $said != *"$2"* ]]
+    [[ $status == 1 && ! -s "$logs/$1.out" && $said != *"$2"* ]] || return 1
+    [[ $said == *"$3"* || ( $# == 4 && $said == *"$4"* ) ]]
 }
 
 version() { sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood; }

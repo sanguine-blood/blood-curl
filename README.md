@@ -8,8 +8,6 @@ It runs on macOS and Linux and needs libcurl 7.80.0 or newer, built on OpenSSL o
 
 Copy the dependencies and the grants to your `package.blood` and run `blood pkg lock`. In a workspace the grants belong in `workspace.blood`.
 
-Until the `v0.1.0` tag is available, use `github:sanguine-blood/blood-curl@cf63beda2bd2f9f647e790ea4406206c3fe651c6` for the `curl` URL below. That commit contains version 0.1.0.
-
 ```blood
 Package {
     name: "fetch"
@@ -57,6 +55,8 @@ fn print_page(url: str) -> u8 needs { http.Client, std.sys.Stdio } {
 ```
 
 This is `examples/fetch`. In a checkout, `blood pkg fetch` gets what it depends on and `blood run fetch.main -- https://example.com/` runs it.
+
+The [release downloads](https://github.com/sanguine-blood/blood-curl/releases/latest) include the source and both compiled examples for macOS and Linux. Verify the archive against `SHA256SUMS`, extract it, and run `bin/fetch https://example.com/` or `bin/fetch-proxied https://example.com/`. Both use the system's libcurl.
 
 ## Settings
 

@@ -2,17 +2,9 @@
 
 ## Unreleased
 
-### Changed
+## 0.1.0 - 2026-12-25
 
-- The workspace and its Blood dependencies now use Blood 0.0.23.
-
-### Fixed
-
-- Both fetch examples report why a connection failed on Blood 0.0.23 without printing the request URL.
-
-## 0.1.0 - 2026-12-24
-
-Tested with Blood 0.0.22.
+Tested with Blood 0.0.23.
 
 ### Added
 
@@ -21,3 +13,4 @@ Tested with Blood 0.0.22.
 - HTTP/2 when a server offers it, and connections that are used again. A `POST` that the server may have received is not sent twice, unless the server says that it did not look at it, and `Connection: close` gives a request a connection of its own.
 - HTTP, HTTPS and SOCKS proxies, set by hand or taken from the environment.
 - Streamed response bodies, and `execute_all` with up to 64 connections to a server.
+- Source and compiled `fetch` and `fetch-proxied` examples for macOS and Linux. The examples report connection errors on stderr without printing the request URL.
